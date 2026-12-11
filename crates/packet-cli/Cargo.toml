@@ -10,10 +10,15 @@ name = "packetscope"
 path = "src/main.rs"
 
 [dependencies]
-packet-core = { workspace = true }
-packet-capture = { workspace = true }
+packet-core = { workspace = true, default-features = false }
+packet-capture = { workspace = true, default-features = false }
 clap = { workspace = true }
 anyhow = { workspace = true }
+
+[features]
+default = ["libpcap"]
+# 逐级转发：Windows 无 Npcap SDK 时 CI 以 --no-default-features 构建
+libpcap = ["packet-core/libpcap", "packet-capture/libpcap"]
 
 [lints]
 workspace = true
