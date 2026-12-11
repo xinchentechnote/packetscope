@@ -1,0 +1,19 @@
+[package]
+name = "packet-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "packetscope"
+path = "src/main.rs"
+
+[dependencies]
+packet-core = { workspace = true }
+packet-capture = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+
+[lints]
+workspace = true

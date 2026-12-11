@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["PacketScope contributors"]
+
+# ──────────────────────────────────────────────────────────────────────
+# 工作区成员（路径依赖统一在此声明，成员 Cargo.toml 用 { workspace = true } 引用；
+# 仅声明已被某个成员实际引用的条目，后续阶段接入新 crate 时再增补）
+# ──────────────────────────────────────────────────────────────────────
+[workspace.dependencies]
+packet-model = { path = "crates/packet-model" }
+packet-capture = { path = "crates/packet-capture" }
+packet-decode = { path = "crates/packet-decode" }
+packet-framing = { path = "crates/packet-framing" }
+packet-dsl = { path = "crates/packet-dsl" }
+packet-parser = { path = "crates/packet-parser" }
+packet-storage = { path = "crates/packet-storage" }
+packet-core = { path = "crates/packet-core" }
+
+# ── 外部依赖（版本与许可证已于 2026-12 核对 crates.io）────────────────
+bytes = "1.12"
+smol_str = "0.3"
+thiserror = "2.0"
+anyhow = "1.0"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+clap = { version = "4.6", features = ["derive"] }
+pcap = "2.5"
+rustc-hash = "2"
+eframe = "0.38"
+
+# ──────────────────────────────────────────────────────────────────────
+# 全工作区 Lint：业务代码禁止 unwrap/expect（测试代码在各 crate 顶部豁免）
+# ──────────────────────────────────────────────────────────────────────
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+
+# 开发模式：自身 O1 便于调试；依赖 O2 保证 egui 在 dev 下也流畅
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"

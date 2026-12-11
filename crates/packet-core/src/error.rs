@@ -1,0 +1,29 @@
+//! 内核错误：聚合下游 crate 的错误并补充内核级错误。
+
+/// packet-core 错误。
+#[derive(Debug, thiserror::Error)]
+pub enum CoreError {
+    /// capture 层错误。
+    #[error(transparent)]
+    Capture(#[from] packet_capture::CaptureError),
+
+    /// framing 层错误。
+    #[error(transparent)]
+    Framing(#[from] packet_framing::FramingError),
+
+    /// DSL 层错误。
+    #[error(transparent)]
+    Dsl(#[from] packet_dsl::DslError),
+
+    /// storage 层错误。
+    #[error(transparent)]
+    Storage(#[from] packet_storage::StorageError),
+
+    /// 功能尚未到达对应阶段（诚实的桩，不冒充实现）。
+    #[error("该功能将在 {phase} 提供")]
+    NotImplemented { phase: &'static str },
+
+    /// 配置错误。
+    #[error("配置错误: {0}")]
+    Config(String),
+}

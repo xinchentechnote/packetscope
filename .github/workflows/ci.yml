@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Linux：libpcap（抓包）+ egui/winit 链接期所需系统库
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libpcap-dev libxkbcommon-dev libwayland-dev
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      # Windows：runner 无 Npcap SDK，关闭 default features（packet-capture
+      # 退化为 MockSource-only 构建，见 crates/packet-capture 的 feature 门控）
+      - name: Clippy
+        shell: bash
+        run: |
+          EXTRA=""
+          if [ "$RUNNER_OS" = "Windows" ]; then EXTRA="--no-default-features"; fi
+          cargo clippy --workspace --all-targets $EXTRA -- -D warnings
+
+      - name: Test
+        shell: bash
+        run: |
+          EXTRA=""
+          if [ "$RUNNER_OS" = "Windows" ]; then EXTRA="--no-default-features"; fi
+          cargo test --workspace $EXTRA

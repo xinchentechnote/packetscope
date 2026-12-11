@@ -1,0 +1,20 @@
+[package]
+name = "packet-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+packet-model = { workspace = true }
+bytes = { workspace = true }
+thiserror = { workspace = true }
+pcap = { workspace = true, optional = true }
+
+[features]
+default = ["libpcap"]
+# 链接系统 libpcap。Windows CI 无 Npcap SDK 时以 --no-default-features 构建。
+libpcap = ["dep:pcap"]
+
+[lints]
+workspace = true

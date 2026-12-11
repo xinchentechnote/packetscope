@@ -1,0 +1,15 @@
+[package]
+name = "packet-dsl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+packet-model = { workspace = true }
+packet-framing = { workspace = true }
+smol_str = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

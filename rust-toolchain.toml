@@ -1,0 +1,4 @@
+# PacketScope 使用最新 Rust Stable（与 CI 一致）。
+# eframe 0.38 要求 rustc >= 1.95；本文件让 rustup 自动为项目选择已安装的 stable。
+[toolchain]
+channel = "stable"

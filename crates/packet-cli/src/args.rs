@@ -1,0 +1,261 @@
+//! clap 参数定义（与 docs/architecture.md §11 的命令表一一对应）。
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+
+/// 基于 Rust + PCAP + DSL 的可视化网络协议分析器。
+#[derive(Debug, Parser)]
+#[command(
+    name = "packetscope",
+    version,
+    about = "可视化网络协议分析器：抓包 / TCP 流重组 / DSL 协议解析",
+    long_about = None
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// 列出可用网卡
+    Interfaces,
+    /// 实时抓包（Phase 5 提供）
+    Capture(CaptureArgs),
+    /// 分析 PCAP/PCAPNG 文件（Phase 2 提供）
+    Analyze(AnalyzeArgs),
+    /// 查看指定 TCP 流 / Follow Stream（Phase 3 提供）
+    Stream(StreamArgs),
+    /// 深度解析单条报文（Phase 2 提供）
+    Decode(DecodeArgs),
+    /// 校验协议 Schema（Phase 4 提供）
+    Validate(ValidateArgs),
+    /// 列出已注册协议（Phase 4 提供）
+    Protocols(ProtocolsArgs),
+    /// 按捕获时序回放（Phase 7 提供）
+    Replay(ReplayArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CaptureArgs {
+    /// 网卡名（可用 `interfaces` 查看）
+    #[arg(short, long)]
+    pub interface: Option<String>,
+
+    /// BPF 抓包过滤表达式（抓包前过滤，不可逆；与显示过滤不同）
+    #[arg(short, long)]
+    pub filter: Option<String>,
+
+    /// 输出 pcap 文件
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+
+    /// 协议 Schema 名（用于实时解析）
+    #[arg(short, long)]
+    pub protocol: Option<String>,
+
+    /// 最大抓包数量
+    #[arg(long)]
+    pub max_packets: Option<u64>,
+
+    /// 最大抓包时长（秒）
+    #[arg(long)]
+    pub duration: Option<u64>,
+
+    /// libpcap 内核缓冲区大小（字节）
+    #[arg(long)]
+    pub buffer_size: Option<u32>,
+
+    /// 每包最大捕获字节数（snaplen）
+    #[arg(long)]
+    pub snaplen: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+pub struct AnalyzeArgs {
+    /// 输入 PCAP/PCAPNG 文件
+    #[arg(short, long)]
+    pub input: PathBuf,
+
+    /// 协议 Schema 名（如 SSE_ORDER）
+    #[arg(short, long)]
+    pub protocol: Option<String>,
+
+    /// 显示过滤表达式（完整语法 Phase 4 起支持）
+    #[arg(long)]
+    pub display_filter: Option<String>,
+
+    /// 输出格式
+    #[arg(long, value_enum, default_value = "text")]
+    pub format: ListFormat,
+
+    /// 输出文件（缺省打印到 stdout）
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+
+    /// 仅分析指定 TCP 流
+    #[arg(long)]
+    pub stream_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ListFormat {
+    Text,
+    Json,
+    Csv,
+}
+
+#[derive(Debug, Args)]
+pub struct StreamArgs {
+    /// 输入文件
+    #[arg(short, long)]
+    pub input: PathBuf,
+
+    /// 流 ID
+    #[arg(long)]
+    pub flow_id: u64,
+
+    /// 流方向过滤
+    #[arg(short, long, value_enum)]
+    pub direction: Option<StreamDirection>,
+
+    /// 输出格式
+    #[arg(long, value_enum, default_value = "annotated")]
+    pub format: StreamFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum StreamDirection {
+    /// 仅客户端方向
+    Client,
+    /// 仅服务端方向
+    Server,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum StreamFormat {
+    Raw,
+    Ascii,
+    Annotated,
+    Json,
+}
+
+#[derive(Debug, Args)]
+pub struct DecodeArgs {
+    /// 输入文件
+    #[arg(short, long)]
+    pub input: PathBuf,
+
+    /// 报文 ID
+    #[arg(long)]
+    pub packet_id: u64,
+
+    /// 协议 Schema 名
+    #[arg(short, long)]
+    pub protocol: Option<String>,
+
+    /// 输出格式
+    #[arg(long, value_enum, default_value = "text")]
+    pub format: ListFormat,
+}
+
+#[derive(Debug, Args)]
+pub struct ValidateArgs {
+    /// PSL Schema 文件路径
+    #[arg(long)]
+    pub schema: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ProtocolsArgs {
+    /// 额外的 Schema 搜索路径
+    #[arg(long)]
+    pub paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct ReplayArgs {
+    /// 输入文件
+    #[arg(short, long)]
+    pub input: PathBuf,
+
+    /// 回放速度：realtime / N（如 2x）/ step
+    #[arg(long, default_value = "realtime")]
+    pub speed: String,
+
+    /// 回放时间窗口（秒）
+    #[arg(long)]
+    pub window: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interfaces_takes_no_arguments() {
+        let cli = Cli::try_parse_from(["packetscope", "interfaces"]).expect("valid invocation");
+        assert!(matches!(cli.command, Command::Interfaces));
+    }
+
+    #[test]
+    fn capture_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "packetscope",
+            "capture",
+            "-i",
+            "en0",
+            "-f",
+            "tcp port 9001",
+            "--snaplen",
+            "2048",
+            "--max-packets",
+            "100",
+        ])
+        .expect("valid invocation");
+        match cli.command {
+            Command::Capture(a) => {
+                assert_eq!(a.interface.as_deref(), Some("en0"));
+                assert_eq!(a.filter.as_deref(), Some("tcp port 9001"));
+                assert_eq!(a.snaplen, Some(2048));
+                assert_eq!(a.max_packets, Some(100));
+                assert!(a.output.is_none());
+            }
+            other => unreachable!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn analyze_has_format_default_text() {
+        let cli = Cli::try_parse_from(["packetscope", "analyze", "--input", "a.pcap"])
+            .expect("valid invocation");
+        match cli.command {
+            Command::Analyze(a) => {
+                assert_eq!(a.input, PathBuf::from("a.pcap"));
+                assert_eq!(a.format, ListFormat::Text);
+            }
+            other => unreachable!("unexpected command: {other:?}"),
+        }
+        let cli = Cli::try_parse_from([
+            "packetscope",
+            "analyze",
+            "--input",
+            "a.pcap",
+            "--format",
+            "json",
+        ])
+        .expect("valid invocation");
+        assert!(matches!(
+            cli.command,
+            Command::Analyze(AnalyzeArgs {
+                format: ListFormat::Json,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn unknown_commands_reject() {
+        assert!(Cli::try_parse_from(["packetscope", "no-such-cmd"]).is_err());
+    }
+}

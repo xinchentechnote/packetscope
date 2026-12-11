@@ -1,0 +1,175 @@
+//! Session：一次分析运行的数据容器（报文 / 流 / 消息）。
+//!
+//! GUI 通过事件通知获知变更、通过 `&Session` 访问数据 —— 事件是
+//! 「失效信号」，数据在 Session 中，避免在事件里复制大对象。
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use packet_model::{CapturedPacket, DecodedMessage, FlowId, PacketId, TcpFlow, Timestamp};
+
+/// 分析会话。
+pub struct Session {
+    packets: Vec<Arc<CapturedPacket>>,
+    /// `packets[id-1]` 的下标映射（与 `PacketId` 从 1 起的单调约定一致）。
+    flows: BTreeMap<FlowId, TcpFlow>,
+    messages: Vec<Arc<DecodedMessage>>,
+    first_timestamp: Option<Timestamp>,
+    last_timestamp: Option<Timestamp>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Session {
+    pub fn new() -> Self {
+        Self {
+            packets: Vec::new(),
+            flows: BTreeMap::new(),
+            messages: Vec::new(),
+            first_timestamp: None,
+            last_timestamp: None,
+        }
+    }
+
+    /// 追加一条报文。要求 ID 连续单调（从 1 开始），debug 构建下断言该契约。
+    pub fn push_packet(&mut self, pkt: Arc<CapturedPacket>) {
+        debug_assert_eq!(
+            pkt.id.0 as usize,
+            self.packets.len() + 1,
+            "PacketId 必须从 1 开始连续分配（由 capture 层保证）"
+        );
+        if self.first_timestamp.is_none() {
+            self.first_timestamp = Some(pkt.timestamp);
+        }
+        self.last_timestamp = Some(pkt.timestamp);
+        self.packets.push(pkt);
+    }
+
+    /// 按序号取报文（O(1)）。
+    pub fn packet(&self, id: PacketId) -> Option<&Arc<CapturedPacket>> {
+        let idx = id.0.checked_sub(1)? as usize;
+        self.packets.get(idx).filter(|p| p.id == id)
+    }
+
+    /// 全部报文（GUI 虚拟化列表的数据源）。
+    pub fn packets(&self) -> &[Arc<CapturedPacket>] {
+        &self.packets
+    }
+
+    /// 报文数。
+    pub fn packet_count(&self) -> usize {
+        self.packets.len()
+    }
+
+    /// 合并另一会话的流表（离线分析完成后的导入点；Phase 3 起使用）。
+    pub fn adopt_flow(&mut self, flow: TcpFlow) {
+        self.flows.insert(flow.id, flow);
+    }
+
+    /// 按 ID 取流。
+    pub fn flow(&self, id: FlowId) -> Option<&TcpFlow> {
+        self.flows.get(&id)
+    }
+
+    /// 全部流（按 ID 排序）。
+    pub fn flows(&self) -> impl Iterator<Item = &TcpFlow> {
+        self.flows.values()
+    }
+
+    /// 流数。
+    pub fn flow_count(&self) -> usize {
+        self.flows.len()
+    }
+
+    /// 追加一条解析出的消息（Phase 4 起由 pipeline 产出）。
+    pub fn push_message(&mut self, msg: Arc<DecodedMessage>) {
+        self.messages.push(msg);
+    }
+
+    /// 全部消息。
+    pub fn messages(&self) -> &[Arc<DecodedMessage>] {
+        &self.messages
+    }
+
+    /// 消息数。
+    pub fn message_count(&self) -> usize {
+        self.messages.len()
+    }
+
+    /// 首包时间。
+    pub fn first_timestamp(&self) -> Option<Timestamp> {
+        self.first_timestamp
+    }
+
+    /// 尾包时间。
+    pub fn last_timestamp(&self) -> Option<Timestamp> {
+        self.last_timestamp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use packet_model::{LinkType, PacketSpan};
+
+    fn packet(id: u64, ts: u64) -> Arc<CapturedPacket> {
+        Arc::new(CapturedPacket {
+            id: PacketId(id),
+            timestamp: Timestamp::from_unix_micros(ts),
+            interface_id: 0,
+            link_type: LinkType::Ethernet,
+            captured_len: 4,
+            original_len: 4,
+            data: Bytes::from_static(&[0x00, 0x01, 0x02, 0x03]),
+        })
+    }
+
+    #[test]
+    fn packets_are_indexable_and_timestamped() {
+        let mut s = Session::new();
+        assert_eq!(s.packet_count(), 0);
+        assert!(s.first_timestamp().is_none());
+
+        s.push_packet(packet(1, 100));
+        s.push_packet(packet(2, 300));
+        assert_eq!(s.packet_count(), 2);
+        assert_eq!(s.packet(PacketId(1)).map(|p| p.id), Some(PacketId(1)));
+        assert!(s.packet(PacketId(3)).is_none()); // 越界
+        assert_eq!(
+            s.first_timestamp().map(|t| t.as_nanos()),
+            Some(Timestamp::from_unix_micros(100).as_nanos())
+        );
+        assert_eq!(
+            s.last_timestamp().map(|t| t.as_nanos()),
+            Some(Timestamp::from_unix_micros(300).as_nanos())
+        );
+    }
+
+    #[test]
+    fn flows_are_adopted_in_id_order() {
+        use packet_model::{FlowKey, IpEndpoint};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let ep = |a: u8, p: u16| IpEndpoint::new(IpAddr::V4(Ipv4Addr::new(10, 1, 0, a)), p);
+        let key = FlowKey::new(ep(1, 1000), ep(2, 80));
+        let mut flow = TcpFlow::new(FlowId(1), key, ep(1, 1000), Timestamp::from_unix_micros(0));
+        flow.state = packet_model::TcpFlowState::Closed(packet_model::CloseReason::Rst);
+        let mut s = Session::new();
+        s.adopt_flow(flow);
+        assert_eq!(s.flow_count(), 1);
+        assert_eq!(s.flow(FlowId(1)).map(|f| f.id), Some(FlowId(1)));
+        let ids: Vec<FlowId> = s.flows().map(|f| f.id).collect();
+        assert_eq!(ids, vec![FlowId(1)]);
+    }
+
+    #[test]
+    fn packets_span_helpers_stay_usable() {
+        let span = PacketSpan::single(PacketId(2));
+        assert!(span.contains(PacketId(2)));
+    }
+}
