@@ -14,7 +14,7 @@ authors = ["PacketScope contributors"]
 # ──────────────────────────────────────────────────────────────────────
 [workspace.dependencies]
 packet-model = { path = "crates/packet-model" }
-packet-capture = { path = "crates/packet-capture" }
+packet-capture = { path = "crates/packet-capture", default-features = false }
 packet-decode = { path = "crates/packet-decode" }
 packet-framing = { path = "crates/packet-framing" }
 packet-dsl = { path = "crates/packet-dsl" }
