@@ -147,10 +147,10 @@ fn check_no_recursion(schema: &ProtocolSchema) -> Result<(), DslError> {
                     if let FieldKind::Nested { struct_name } = &f.kind {
                         stack.push(struct_name.clone());
                     }
-                    if let FieldKind::Repeat { elem, .. } = &f.kind {
-                        if let FieldKind::Nested { struct_name } = &elem.kind {
-                            stack.push(struct_name.clone());
-                        }
+                    if let FieldKind::Repeat { elem, .. } = &f.kind
+                        && let FieldKind::Nested { struct_name } = &elem.kind
+                    {
+                        stack.push(struct_name.clone());
                     }
                 }
             }
@@ -241,12 +241,12 @@ fn validate_field_kind(
             Ok(())
         }
         FieldKind::Checksum { coverage, .. } => {
-            if let crate::schema::Coverage::Between { start, end } = coverage {
-                if end < start {
-                    return Err(DslError::Validation {
-                        message: format!("checksum '{field_name}' 覆盖区间 end < start"),
-                    });
-                }
+            if let crate::schema::Coverage::Between { start, end } = coverage
+                && end < start
+            {
+                return Err(DslError::Validation {
+                    message: format!("checksum '{field_name}' 覆盖区间 end < start"),
+                });
             }
             Ok(())
         }
