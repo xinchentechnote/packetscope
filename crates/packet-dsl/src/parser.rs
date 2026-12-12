@@ -150,7 +150,7 @@ impl Parser {
             && s[1..].bytes().all(|b| b.is_ascii_digit())
         {
             self.advance();
-            s[1..].parse::<u8>().expect("digit-checked above")
+            s[1..].parse::<u8>().unwrap_or(0) // 数字已校验，防御性兜底
         } else if self.eat_kw("v") {
             self.expect_num()? as u8
         } else {
@@ -1189,7 +1189,7 @@ impl Parser {
         }
         match self.advance().tok {
             Tok::Num(n) => Ok(IntExpr::Const(n)),
-            Tok::Ident(s) => Ok(IntExpr::Field(SmolStr::new(s.to_string()))),
+            Tok::Ident(s) => Ok(IntExpr::Field(s)),
             other => Err(DslError::Parse {
                 line,
                 col,

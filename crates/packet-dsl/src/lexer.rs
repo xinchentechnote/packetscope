@@ -325,7 +325,7 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, DslError> {
                     });
                 }
                 out.push(SpannedTok {
-                    tok: Tok::Doc(SmolStr::new(doc.trim().to_string())),
+                    tok: Tok::Doc(SmolStr::from(doc.trim())),
                     line: tok_line,
                     col: tok_col,
                 });
@@ -454,7 +454,7 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, DslError> {
                         num.push(chars[i]);
                         bump!();
                     }
-                    let value = u64::from_str_radix(&num, 10).map_err(|_| DslError::Parse {
+                    let value = num.parse::<u64>().map_err(|_| DslError::Parse {
                         line: tok_line,
                         col: tok_col,
                         message: format!("整数解析失败: {num}"),

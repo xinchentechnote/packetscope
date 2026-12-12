@@ -116,12 +116,12 @@ fn validate_dispatch(schema: &ProtocolSchema) -> Result<u32, DslError> {
             });
         }
     }
-    if let Some(d) = &dispatch.default {
-        if !schema.variants.contains_key(d) {
-            return Err(DslError::Validation {
-                message: format!("dispatch default 目标 '{d}' 不存在"),
-            });
-        }
+    if let Some(d) = &dispatch.default
+        && !schema.variants.contains_key(d)
+    {
+        return Err(DslError::Validation {
+            message: format!("dispatch default 目标 '{d}' 不存在"),
+        });
     }
     Ok(offset)
 }
