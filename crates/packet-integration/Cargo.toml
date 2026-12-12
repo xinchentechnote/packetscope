@@ -13,6 +13,8 @@ publish = false
 packet-model = { workspace = true }
 packet-capture = { workspace = true }
 packet-decode = { workspace = true }
+packet-core = { workspace = true, default-features = false }
+packet-parser = { workspace = true }
 packet-fixtures = { path = "../packet-fixtures" }
 
 [lints]

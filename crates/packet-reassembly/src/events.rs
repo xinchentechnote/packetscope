@@ -28,9 +28,9 @@ pub enum ReassemblyEvent {
         pkt: PacketId,
     },
     /// 打开 gap：`from`（不含）到 `to`（含）之间的序列号区间数据缺失。
-    GapOpened { from: u32, to: u32 },
+    GapOpened { from: u64, to: u64 },
     /// gap 等待超时被放弃，后续 pending 数据将按序交付。
-    GapAbandoned { from: u32, to: u32 },
+    GapAbandoned { from: u64, to: u64 },
     /// 乱序缓冲超过 `pending_limit_bytes`，丢弃了数据。
     BufferOverflow { dropped_bytes: u64 },
     /// 单方向流关闭（FIN / RST / 超时等）。

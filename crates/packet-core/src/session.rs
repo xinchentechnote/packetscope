@@ -6,14 +6,33 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use packet_decode::DecodedLayers;
-use packet_model::{CapturedPacket, DecodedMessage, FlowId, PacketId, TcpFlow, Timestamp};
+use packet_model::{
+    CapturedPacket, DecodedMessage, Direction, FlowId, PacketId, TcpFlow, Timestamp,
+};
+
+/// 重组流的一个连续 chunk（P3 交付粒度；消息边界 P4 叠加）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamChunk {
+    /// 流偏移（seq − anchor）。
+    pub stream_offset: u64,
+    /// 连续字节。
+    pub bytes: Bytes,
+    /// 贡献报文区间。
+    pub packets: packet_model::PacketSpan,
+}
 
 /// 分析会话。
 pub struct Session {
     packets: Vec<Arc<CapturedPacket>>,
     /// 与 `packets` 平行的解码结果（`decoded[id-1]` 对应 `packets[id-1]`）。
     decoded: Vec<Arc<DecodedLayers>>,
+    /// 重组流数据：flow_id → [C→S chunks, S→C chunks]（按 offset 升序追加）。
+    stream_chunks: rustc_hash::FxHashMap<FlowId, [Vec<StreamChunk>; 2]>,
+    /// 已关闭流的终态快照（Follow Stream / Flows 列表数据源）。
+    finished_flows: BTreeMap<FlowId, TcpFlow>,
     /// `packets[id-1]` 的下标映射（与 `PacketId` 从 1 起的单调约定一致）。
     flows: BTreeMap<FlowId, TcpFlow>,
     messages: Vec<Arc<DecodedMessage>>,
@@ -32,6 +51,8 @@ impl Session {
         Self {
             packets: Vec::new(),
             decoded: Vec::new(),
+            stream_chunks: rustc_hash::FxHashMap::default(),
+            finished_flows: BTreeMap::new(),
             flows: BTreeMap::new(),
             messages: Vec::new(),
             first_timestamp: None,
@@ -97,9 +118,45 @@ impl Session {
         self.packets.len()
     }
 
-    /// 合并另一会话的流表（离线分析完成后的导入点；Phase 3 起使用）。
+    /// 追加一个重组 chunk（pipeline 在 FlowEvent::StreamData 时调用）。
+    pub fn push_stream_chunk(&mut self, flow_id: FlowId, direction: Direction, chunk: StreamChunk) {
+        self.stream_chunks
+            .entry(flow_id)
+            .or_insert_with(|| [Vec::new(), Vec::new()])[direction.as_index()]
+        .push(chunk);
+    }
+
+    /// 按方向取某流的 chunk 列表（按到达序，offset 单调）。
+    pub fn stream_chunks(&self, flow_id: FlowId, direction: Direction) -> &[StreamChunk] {
+        self.stream_chunks
+            .get(&flow_id)
+            .map(|dirs| dirs[direction.as_index()].as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// 流是否已有重组数据。
+    pub fn has_stream_data(&self, flow_id: FlowId) -> bool {
+        self.stream_chunks.contains_key(&flow_id)
+    }
+
+    /// 合并另一会话的流表（pipeline 在 FlowClosed 时同步快照）。
     pub fn adopt_flow(&mut self, flow: TcpFlow) {
         self.flows.insert(flow.id, flow);
+    }
+
+    /// 记录关闭流的终态快照。
+    pub fn finish_flow(&mut self, flow: TcpFlow) {
+        self.finished_flows.insert(flow.id, flow);
+    }
+
+    /// 已关闭流（按 ID 排序）。
+    pub fn finished_flows(&self) -> impl Iterator<Item = &TcpFlow> {
+        self.finished_flows.values()
+    }
+
+    /// 按 ID 取已关闭流。
+    pub fn finished_flow(&self, id: FlowId) -> Option<&TcpFlow> {
+        self.finished_flows.get(&id)
     }
 
     /// 按 ID 取流。

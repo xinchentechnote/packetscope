@@ -85,6 +85,11 @@ impl FlowTable {
         self.flows.get(key)
     }
 
+    /// 按四元组键可变查找（状态机推进用）。
+    pub fn get_mut(&mut self, key: &FlowKey) -> Option<&mut TcpFlow> {
+        self.flows.get_mut(key)
+    }
+
     /// 按 ID 查找（GUI 列表定位用）。
     pub fn get_by_id(&self, id: FlowId) -> Option<&TcpFlow> {
         self.by_id.get(&id).and_then(|key| self.flows.get(key))
@@ -93,6 +98,14 @@ impl FlowTable {
     /// 按 ID 顺序遍历所有流。
     pub fn iter_by_id(&self) -> impl Iterator<Item = &TcpFlow> {
         self.by_id.values().filter_map(|key| self.flows.get(key))
+    }
+
+    /// 移除流（关闭 / 复用 / 驱逐后由 FlowEngine 调用）。
+    /// 返回被移除的流（若有）。
+    pub fn remove(&mut self, key: &FlowKey) -> Option<TcpFlow> {
+        let flow = self.flows.remove(key)?;
+        self.by_id.remove(&flow.id);
+        Some(flow)
     }
 }
 

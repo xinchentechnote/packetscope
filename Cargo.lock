@@ -2742,10 +2742,13 @@ dependencies = [
  "packet-capture",
  "packet-decode",
  "packet-dsl",
+ "packet-fixtures",
+ "packet-flow",
  "packet-framing",
  "packet-model",
  "packet-parser",
  "packet-storage",
+ "rustc-hash 2.1.4",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2795,7 +2798,10 @@ dependencies = [
 name = "packet-flow"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "packet-decode",
  "packet-model",
+ "packet-reassembly",
  "rustc-hash 2.1.4",
  "thiserror 2.0.21",
 ]
@@ -2822,9 +2828,11 @@ name = "packet-integration"
 version = "0.1.0"
 dependencies = [
  "packet-capture",
+ "packet-core",
  "packet-decode",
  "packet-fixtures",
  "packet-model",
+ "packet-parser",
 ]
 
 [[package]]
@@ -2852,7 +2860,9 @@ name = "packet-reassembly"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "criterion",
  "packet-model",
+ "proptest",
 ]
 
 [[package]]

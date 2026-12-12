@@ -7,8 +7,14 @@ authors.workspace = true
 
 [dependencies]
 packet-model = { workspace = true }
+packet-decode = { workspace = true }
+packet-reassembly = { path = "../packet-reassembly" }
+bytes = { workspace = true }
 rustc-hash = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+packet-decode = { workspace = true }

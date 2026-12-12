@@ -2,14 +2,16 @@
 
 //! # packet-flow
 //!
-//! TCP 流表：规范化四元组 → [`TcpFlow`] 的管理。
+//! TCP 流表与生命周期编排。
 //!
 //! 职责边界（docs/architecture.md §3.3）：
-//! - 本 crate 只做「流的生命周期管理」（查找 / 创建 / 关闭 / 驱逐）；
-//! - 字节流的正确性由 `packet-reassembly`（纯算法）负责；
-//! - Phase 1 交付 FlowTable 的建表与查找；SYN/FIN/RST 状态机、
-//!   超时驱逐与端口复用在 Phase 3 接入。
+//! - [`FlowTable`]：四元组 → 流的映射与生命周期（P1）；
+//! - [`FlowEngine`]（P3）：编排层 —— 每流双方向 `TcpStreamBuffer` 的持有者，
+//!   SYN 复用 / FIN / RST / 空闲驱逐 / EOF 清算，输出 [`FlowEvent`]；
+//! - 字节流的正确性由 `packet-reassembly`（纯算法 crate）负责。
 
+pub mod engine;
 pub mod table;
 
+pub use engine::{FlowEngine, FlowEvent};
 pub use table::{FlowError, FlowTable};

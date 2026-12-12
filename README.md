@@ -31,7 +31,7 @@ trait 接口、CLI/GUI 骨架、CI。阶段计划见架构文档 §16，权威�
 | P0 | 架构设计 | ✅ |
 | P1 | 项目骨架（本仓库当前状态） | ✅ |
 | P2 | PCAP 离线分析（CLI：L2-L4 解码 / analyze / decode） | ✅ |
-| P3 | TCP Flow 与流重组（CLI：stream） | ⬜ |
+| P3 | TCP Flow 与流重组（CLI：stream） | ✅ |
 | P4 | DSL Framing 与字段解析引擎（CLI：validate / protocols） | ⬜ |
 | P5 | 实时抓包（CLI：capture） | ⬜ |
 | P6 | 协议分析平台（PacketDSL 导入 / 导出 / 回归 / 插件 / replay） | ⬜ |

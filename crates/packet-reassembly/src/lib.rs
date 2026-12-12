@@ -26,4 +26,5 @@ pub mod seq;
 pub use buffer::TcpStreamBuffer;
 pub use config::{DeliveryMode, ReassemblyConfig};
 pub use events::{ReassemblyEvent, SegmentFlagKind};
+pub use packet_model::GapRange;
 pub use seq::seq_delta;

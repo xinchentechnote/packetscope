@@ -9,5 +9,13 @@ authors.workspace = true
 packet-model = { workspace = true }
 bytes = { workspace = true }
 
+[dev-dependencies]
+criterion = { workspace = true }
+proptest = { workspace = true }
+
+[[bench]]
+name = "reassembly"
+harness = false
+
 [lints]
 workspace = true

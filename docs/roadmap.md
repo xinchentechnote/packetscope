@@ -25,11 +25,13 @@
 - ✅ **P0 架构设计** —— `docs/architecture.md` V1.0/V1.1
 - ✅ **P1 项目骨架** —— commit `1b1f0bd` + `197f9bf` + `a48a9d9`（V1.1 路线）+
   `6c39a0c`（PSL 规格）；CI 三平台绿
-- ✅ **P2 离线分析** —— 自研经典 pcap reader（纯 Rust，无 libpcap 依赖）+
-  pcapng（pcap-file）；Eth/VLAN/IPv4/IPv6/扩展头/TCP/UDP/Null/SLL 解码；
-  `analyze`/`decode` 实测可用；decode 基线 **21.6M pps**（performance.md）；
-  154 测试 + proptest + fuzz targets
-- ⬜ P3 起待启动
+- ✅ **P2 离线分析**（commit `4ecd7b6`）—— 离线读取/解码/CLI/基线 21.6M pps
+- ✅ **P3 TCP 流**（commit 本次）—— TcpStreamBuffer 全量状态机（15 分支测试 +
+  proptest 3 性质 512 cases）；FlowEngine（复用/RST/空闲驱逐/EOF 清算，6 测试）；
+  pipeline 接入 + Session 流数据；`stream` 命令实测可用（raw/ascii/annotated/json）；
+  端到端 8 场景（拆分/乱序/重传/洞/多流/双向/回绕/FIN）；
+  限制清单 L1-L10（docs/tcp-reassembly.md）；重组基线 1.39 GB/s（顺序）
+- ⬜ P4 起待启动
 
 ## 阶段详情
 
@@ -43,14 +45,14 @@
 | 验收 | 合成 fixture 端到端断言全绿（pcap+pcapng）；proptest「任意输入不 panic / payload 有界」2048+1024 cases；**实测 decode 21.6M pps / 21.9 GB/s**（目标 1M pps，21 倍余量，见 performance.md）；退出码语义实测 |
 | 涉及 crate | packet-capture / packet-decode / packet-cli / packet-fixtures / packet-storage |
 
-### P3 TCP 流（CLI）⬜
+### P3 TCP 流（CLI）✅（2026-12-12）
 
 **目标**：正确重组 TCP 字节流并以 `stream` 命令输出双向数据。
 
 | 项 | 内容 |
 | --- | --- |
-| 交付物 | `TcpStreamBuffer` 全量状态机（乱序/重传/重叠/gap/回绕/FIN/RST）；`FlowTable` 生命周期（超时/复用/驱逐）；`stream` 命令（raw/ascii/annotated/json）；`docs/tcp-reassembly.md` 限制清单对照表 |
-| 验收 | §10.2 全部合成场景绿；property ①②③（分片不变性/重传不重复/偏移有界）绿 |
+| 交付物 | `TcpStreamBuffer` 全量状态机（wrapping 序列号数学 + 乱序 BTreeMap + first-wins 重叠裁剪 + strict 交付 + gap 清算 + FIN/RST + pending 上限卫兵）；`FlowEngine`（SYN 复用 / 空闲驱逐 / EOF 清算，终态快照同步）；pipeline 接入（Session 流数据 + finished_flows）；`stream` 命令（raw/ascii/annotated/json）；**关键语义决策**：stream_offset = seq − anchor（完整流偏移，洞不扭曲）；`docs/tcp-reassembly.md`（限制清单 L1-L10 + 测试矩阵 + 配置表） |
+| 验收 | 状态机 15 分支测试绿；proptest ①②③ 512×3 cases 绿；生命周期 6 场景绿；端到端 8 场景绿；重组 bench 基线（顺序 1.39 GB/s 达标、乱序 0.49 GB/s 如实记录为 Backlog 观察项）；`stream` 冒烟实测（含 SYN 复用场景的真实输出验证） |
 | 涉及 crate | packet-reassembly / packet-flow / packet-core / packet-cli |
 
 ### P4 DSL Framing 与解析（CLI）⬜

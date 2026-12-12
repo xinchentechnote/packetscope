@@ -27,15 +27,124 @@ pub fn run(cli: Cli) -> Result<u8> {
         Command::Capture(_) => {
             bail!("`capture` 将在 Phase 5 提供：实时抓包 / BPF 过滤 / 落盘 / 统计 / 暂停恢复")
         }
-        Command::Stream(_) => {
-            bail!("`stream` 将在 Phase 3 提供：TCP 重组 / Follow Stream / 双向数据导出")
-        }
+        Command::Stream(args) => stream(args),
         Command::Validate(_) => {
             bail!("`validate` 将在 Phase 4 提供：PSL Schema 词法/语法/语义校验")
         }
         Command::Protocols(_) => bail!("`protocols` 将在 Phase 4 提供：已注册协议与 Schema 清单"),
         Command::Replay(_) => bail!("`replay` 将在 Phase 6 提供：按捕获时序回放与速度控制"),
     }
+}
+
+fn stream(args: crate::args::StreamArgs) -> Result<u8> {
+    use packet_core::session::StreamChunk;
+    use packet_model::{Direction, StreamIntegrity};
+
+    let mut engine = packet_core::AnalysisEngine::new_default();
+    let source = packet_capture::open_offline(&args.input)?;
+    engine.run_offline(source)?;
+    let session = engine.session();
+
+    let flow_id = packet_model::FlowId(args.flow_id);
+    let Some(flow) = session
+        .finished_flow(flow_id)
+        .or_else(|| session.flow(flow_id))
+    else {
+        let total = session.finished_flows().count() + session.flows().count();
+        bail!(
+            "流 {} 不存在（该文件共 {} 条流；用 `analyze` 查看 Flow 列）",
+            args.flow_id,
+            total
+        );
+    };
+
+    let directions: &[Direction] = match args.direction {
+        Some(crate::args::StreamDirection::Client) => &[Direction::ClientToServer],
+        Some(crate::args::StreamDirection::Server) => &[Direction::ServerToClient],
+        None => &[Direction::ClientToServer, Direction::ServerToClient],
+    };
+
+    match args.format {
+        crate::args::StreamFormat::Json => {
+            for dir in directions {
+                let chunks = session.stream_chunks(flow_id, *dir);
+                for c in chunks {
+                    println!(
+                        "{{\"flow\":{},\"dir\":\"{}\",\"offset\":{},\"len\":{},\"packets\":\"{}\"}}",
+                        flow_id.0,
+                        dir.label(),
+                        c.stream_offset,
+                        c.bytes.len(),
+                        c.packets
+                    );
+                }
+            }
+        }
+        crate::args::StreamFormat::Raw | crate::args::StreamFormat::Ascii => {
+            for dir in directions {
+                let chunks = session.stream_chunks(flow_id, *dir);
+                if chunks.is_empty() && args.direction.is_none() {
+                    continue;
+                }
+                println!(
+                    "===== {} ({} bytes) =====",
+                    dir.label(),
+                    chunks.iter().map(|c| c.bytes.len()).sum::<usize>()
+                );
+                for StreamChunk { bytes, .. } in chunks {
+                    if matches!(args.format, crate::args::StreamFormat::Raw) {
+                        use std::io::Write;
+                        std::io::stdout().write_all(bytes)?;
+                    } else {
+                        for b in bytes.iter() {
+                            let ch = if (0x20..0x7F).contains(b) {
+                                *b as char
+                            } else {
+                                '.'
+                            };
+                            print!("{ch}");
+                        }
+                        println!();
+                    }
+                }
+                println!();
+            }
+        }
+        crate::args::StreamFormat::Annotated => {
+            println!(
+                "Flow {} : {}  state={:?}  initiator={}",
+                flow_id, flow.key, flow.state, flow.initiator
+            );
+            for dir in directions {
+                let stream = &flow.streams[dir.as_index()];
+                let chunks = session.stream_chunks(flow_id, *dir);
+                println!(
+                    "  -- {} isn={:?} delivered={} retrans={} ooo={} overlap={} integrity={:?}",
+                    dir.label(),
+                    stream.isn,
+                    stream.delivered_bytes,
+                    stream.stats.retransmits,
+                    stream.stats.out_of_order,
+                    stream.stats.overlaps,
+                    stream.integrity
+                );
+                if let StreamIntegrity::Missing { ranges } = &stream.integrity {
+                    for g in ranges {
+                        println!("     [gap offset={} len={}]", g.start, g.len);
+                    }
+                }
+                for c in chunks {
+                    println!(
+                        "     @{} ({} bytes, pkt {})",
+                        c.stream_offset,
+                        c.bytes.len(),
+                        c.packets
+                    );
+                }
+            }
+        }
+    }
+    Ok(0)
 }
 
 fn list_interfaces() -> Result<()> {
