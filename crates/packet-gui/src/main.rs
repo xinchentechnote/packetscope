@@ -1,8 +1,9 @@
 //! packetscope GUI 入口。
 //!
-//! Phase 1：空窗口骨架（工具栏占位 + 中央提示 + 状态栏）。
-//! 布局目标形态见 docs/architecture.md §12；Phase 2 起接入 packet-core：
-//! Packet List / Protocol Tree / Hex Dump 三视图。
+//! 当前为 P1 骨架窗口（工具栏占位 + 中央提示 + 状态栏）。
+//! 完整界面（Packet List / Protocol Tree / Hex Dump / Stream View）
+//! 在 P7 基于 P2-P6 冻结的分析内核一次交付 —— V1.1 修订：GUI 后置，
+//! 见 docs/roadmap.md。
 //!
 //! 注：eframe 0.38 起 `App` 的必需方法为 `ui(&mut self, ui, frame)`
 //! （根 Ui 由框架提供），逻辑钩子走可选的 `logic(ctx, frame)`。
@@ -24,7 +25,7 @@ fn main() {
     }
 }
 
-/// 应用状态。Phase 2 起持有 packet-core 引擎句柄与事件接收端。
+/// 应用状态。P7 接入 packet-core 引擎句柄与事件接收端。
 #[derive(Default)]
 struct PacketScopeApp {
     /// 过滤表达式输入缓冲。
@@ -33,19 +34,19 @@ struct PacketScopeApp {
 
 impl eframe::App for PacketScopeApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // ── 顶部工具栏（Phase 2/4/5 逐项接入真实功能）────────────────
+        // ── 顶部工具栏（P7 基于 CLI 验证过的内核逐项接入）────────────
         ui.horizontal(|ui| {
             ui.menu_button("文件", |ui| {
-                ui.add_enabled(false, egui::Button::new("打开 PCAP…（Phase 2）"));
+                ui.add_enabled(false, egui::Button::new("打开 PCAP…（P7）"));
                 if ui.add_enabled(false, egui::Button::new("退出")).clicked() {
                     // 接入 real 行为时启用按钮并调用 ui.ctx().send_viewport_cmd
                 }
             });
             ui.separator();
-            ui.add_enabled(false, egui::Button::new("▶ 开始抓包（Phase 5）"));
-            ui.add_enabled(false, egui::Button::new("■ 停止（Phase 5）"));
+            ui.add_enabled(false, egui::Button::new("▶ 开始抓包（P7）"));
+            ui.add_enabled(false, egui::Button::new("■ 停止（P7）"));
             ui.separator();
-            ui.add_enabled(false, egui::Button::new("协议 Schema: （Phase 4）"));
+            ui.add_enabled(false, egui::Button::new("协议 Schema: （P7）"));
         });
 
         ui.separator();

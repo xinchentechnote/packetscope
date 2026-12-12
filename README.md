@@ -20,18 +20,22 @@ PacketScope 面向**自定义二进制协议**的解析与调试，目标是替�
 ## 当前状态
 
 **Phase 1（项目骨架）已完成** —— workspace、14 个 crate、核心数据模型与
-trait 接口、CLI/GUI 骨架、CI。各阶段计划与验收标准见架构文档 §16。
+trait 接口、CLI/GUI 骨架、CI。阶段计划见架构文档 §16，权威进度表见
+[docs/roadmap.md](docs/roadmap.md)。
+
+> **V1.1 修订：GUI 后置** —— GUI 从各阶段剥离，集中到 P7 基于冻结的分析内核
+> 一次交付；P2-P6 走 CLI 路线完整交付分析能力（理由见 roadmap.md）。
 
 | Phase | 内容 | 状态 |
 | --- | --- | --- |
 | P0 | 架构设计 | ✅ |
 | P1 | 项目骨架（本仓库当前状态） | ✅ |
-| P2 | PCAP 离线分析（L2-L4 解码 / CLI / GUI 三视图） | ⬜ |
-| P3 | TCP Flow 与流重组 | ⬜ |
-| P4 | DSL Framing 与字段解析引擎 | ⬜ |
-| P5 | 实时抓包 | ⬜ |
-| P6 | GUI 完善 | ⬜ |
-| P7 | 协议分析平台（PacketDSL 导入 / 导出 / 回归 / 插件） | ⬜ |
+| P2 | PCAP 离线分析（CLI：L2-L4 解码 / analyze / decode） | ⬜ |
+| P3 | TCP Flow 与流重组（CLI：stream） | ⬜ |
+| P4 | DSL Framing 与字段解析引擎（CLI：validate / protocols） | ⬜ |
+| P5 | 实时抓包（CLI：capture） | ⬜ |
+| P6 | 协议分析平台（PacketDSL 导入 / 导出 / 回归 / 插件 / replay） | ⬜ |
+| P7 | GUI 完整桌面端（基于冻结内核一次交付） | ⬜ |
 
 ## 快速开始
 

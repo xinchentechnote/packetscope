@@ -612,11 +612,14 @@ flowchart LR
 | `packetscope decode` | `--input, --packet-id, --protocol, --format(text/json)` | 单包/单消息深解析（含字段树+偏移） |
 | `packetscope validate` | `--schema` | PSL 静态校验，错误带行列/offset |
 | `packetscope protocols` | `--paths` | 已注册协议/Schema 列表（名称/版本/端口/来源） |
-| `packetscope replay` | `--input, --speed(realtime/Nx/step), --window` | 按捕获时序回放（驱动 pipeline 复用，GUI 可视选项 Phase 6） |
+| `packetscope replay` | `--input, --speed(realtime/Nx/step), --window` | 按捕获时序回放（驱动 pipeline 复用；GUI 可视化选项在 P7） |
 
 CLI 输出全部结构化（JSON/CSV 可 `jq`/pandas 消费）；错误统计与失败详情（`--stats`）满足自动化断言。
 
 ## 12. GUI 设计（packet-gui，egui/eframe 0.38）
+
+> **交付阶段：P7**（V1.1 修订：GUI 后置，见 §16.1）。P1 已交付可编译的骨架窗口；
+> 本节描述 P7 基于冻结内核的验收目标形态，设计本身不变。
 
 ### 12.1 布局与交互
 
@@ -687,17 +690,36 @@ CLI 输出全部结构化（JSON/CSV 可 `jq`/pandas 消费）；错误统计与
 
 ## 16. 阶段计划与验收标准
 
-| Phase | 交付 | 验收标准（可执行判定） |
-| --- | --- | --- |
-| **P1 骨架** | workspace + 13 crate 空实现 + trait 定义 + CI + README | `cargo check/test/clippy --workspace` 全绿；CI 三平台绿；`packetscope --help` 可执行；GUI 打开空窗口 |
-| **P2 离线分析** | PCAP 读取 + L2-L4 解码 + CLI `analyze/decode` + GUI 列表/树/Hex | fixture pcap 全部解码断言通过；fuzz decode target 上线无 crash；decode bench 有基线数字 |
-| **P3 TCP 流** | FlowTable + 重组器 + `stream` 命令 + Stream View 初版 | §10.2 全部合成场景测试绿；property ①②③ 绿；重组限制清单逐条对照测试并记录 |
-| **P4 DSL** | PSL 全链路 + `validate/protocols` + 示例协议（chat/tcp-demo/sse_order） | 示例 pcap → 字段树偏移断言；字段↔Hex 联动测试；dsl/framer fuzz 上线；interpreter bench |
-| **P5 实时抓包** | live capture + BPF + 落盘 + 统计 + 暂停恢复 | macOS/Linux 实测冒烟清单（丢包统计、Ctrl-C 优雅退出、暂停后无损）；Windows 离线回归绿 |
-| **P6 GUI 完善** | 六视图联动 + 过滤 + Schema 热切换 + 主题 | §12 交互清单逐项人工验收记录；100 万包文件打开后滚动帧预算达标（附测量方法） |
-| **P7 平台化** | PacketDSL importer + 导出/对比/回归 + 插件接口 Alpha | 导入 szse_bin_v1.29.dsl 解析其 fixture；报文对比 diff 输出；`CustomFramer` 插件示例可编译运行 |
+> **V1.1 修订（2026-12-12）**：GUI 后置 —— 从 P2/P3 剥离 GUI 交付项，
+> 原「P6 GUI 完善」与「P7 平台化」对调：**P6 = 协议分析平台，P7 = GUI**。
+> 决策记录见 §16.1；权威进度表见 `docs/roadmap.md`。
 
-**MVP（第一阶段最小可运行版本）= P1+P2**：`packetscope analyze tests/pcap/xxx.pcap` 输出报文表，`packetscope decode --packet-id N` 层级+Hex，GUI 打开文件显示三视图（L2-L4 树）。P4 完成后即覆盖「替代 tshark+Lua」核心场景的等价闭环。
+### 16.1 GUI 后置决策记录
+
+1. 架构主张「UI 不含任何协议知识」（§1/§3）：GUI 是分析内核之上的纯视图层。
+   内核（`Session` / `SessionEvent` / `DecodedMessage` 契约面）先在 P2-P6 的
+   CLI 路线上打磨稳定，P7 一次开发到位，避免每个阶段跟随内核演进而返工 GUI。
+2. 「替代 tshark + Lua」的核心价值场景（自动化、CI 管道、协议回归）以 CLI 为主，
+   GUI 是面向人工调试的增益层，后置不阻塞核心闭环。
+3. P1 已交付可编译的 GUI 骨架窗口；各阶段产出的内核数据模型即 GUI 的契约面，
+   P7 直接消费，接口不漂移。
+
+### 16.2 阶段计划
+
+| Phase | 交付 | 验收标准（可执行判定） | 状态 |
+| --- | --- | --- | --- |
+| **P1 骨架** | workspace + 14 crate + 数据模型 + trait + CLI/GUI 骨架 + CI | `check/test/clippy/fmt` 全绿；CI 三平台绿；`interfaces` 实测可用 | ✅ |
+| **P2 离线分析（CLI）** | PCAP/PCAPNG 读取 + L2-L4 解码 + `analyze`/`decode`（Text/JSON） | fixture pcap 解码断言全绿；decode fuzz 无 crash；decode bench 基线 | ⬜ |
+| **P3 TCP 流（CLI）** | FlowTable + 重组器全量实现 + `stream` 命令 | §10.2 合成场景全绿；property ①②③ 绿；重组限制清单逐条对照 | ⬜ |
+| **P4 DSL（CLI）** | PSL 全链路 + `validate`/`protocols` + 示例协议 | 示例 pcap → 字段树/偏移断言（数据层）；dsl/framer fuzz；interpreter bench | ⬜ |
+| **P5 实时抓包（CLI）** | `capture` 全功能：BPF / 落盘 / 统计 / 优雅停止 | macOS/Linux 实测冒烟清单；Windows 离线回归绿 | ⬜ |
+| **P6 协议分析平台** | PacketDSL importer + 导出/对比/回归 + 插件接口 Alpha + `replay` | 导入 szse_bin_v1.29.dsl 解析其 fixture；报文 diff；`CustomFramer` 示例可运行 | ⬜ |
+| **P7 GUI** | 完整桌面端：三视图 + Stream View + 过滤/搜索 + Schema 热切换 + 实时抓包控制 + 主题 | §12 交互清单逐项验收；100 万包滚动帧预算达标（附测量方法） | ⬜ |
+
+**MVP（第一阶段最小可运行版本）= P1+P2（纯 CLI）**：
+`packetscope analyze xxx.pcap` 输出报文表与 JSON；`packetscope decode --packet-id N`
+输出分层解析 + Hex。P4 完成即达成「替代 tshark+Lua」的等价闭环（CLI/自动化视角）；
+P7 在冻结内核之上补齐图形界面。
 
 ## 17. 风险清单
 

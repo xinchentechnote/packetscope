@@ -24,7 +24,7 @@ pub fn run(cli: Cli) -> Result<()> {
             bail!("`validate` 将在 Phase 4 提供：PSL Schema 词法/语法/语义校验")
         }
         Command::Protocols(_) => bail!("`protocols` 将在 Phase 4 提供：已注册协议与 Schema 清单"),
-        Command::Replay(_) => bail!("`replay` 将在 Phase 7 提供：按捕获时序回放与速度控制"),
+        Command::Replay(_) => bail!("`replay` 将在 Phase 6 提供：按捕获时序回放与速度控制"),
     }
 }
 

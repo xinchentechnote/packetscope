@@ -32,7 +32,7 @@ pub enum Command {
     Validate(ValidateArgs),
     /// 列出已注册协议（Phase 4 提供）
     Protocols(ProtocolsArgs),
-    /// 按捕获时序回放（Phase 7 提供）
+    /// 按捕获时序回放（Phase 6 提供）
     Replay(ReplayArgs),
 }
 
