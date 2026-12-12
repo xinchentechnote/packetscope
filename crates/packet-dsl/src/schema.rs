@@ -117,10 +117,10 @@ pub enum FieldKind {
         ft: ScalarType,
         endian: Option<Endian>,
     },
-    /// 枚举类型引用（`Side side;`，类型名引用 `enums` 表）。
-    EnumRef {
-        enum_name: String,
-        base: ScalarType,
+    /// 类型引用（`Side side;` / `SessionInfo info;`）：enum 或 struct，
+    /// 由校验器/解释器按注册表判定指向。
+    TypeRef {
+        type_name: String,
         endian: Option<Endian>,
     },
     /// 定长字符串（`char[n]`），可声明填充。
@@ -520,12 +520,11 @@ mod tests {
         }
 
         // Side side; —— 枚举引用字段
-        let side = FieldKind::EnumRef {
-            enum_name: "Side".into(),
-            base: ScalarType::Char,
+        let side = FieldKind::TypeRef {
+            type_name: "Side".into(),
             endian: None,
         };
-        assert!(matches!(side, FieldKind::EnumRef { .. }));
+        assert!(matches!(side, FieldKind::TypeRef { .. }));
 
         // zstring trader_memo : max(64);
         let memo = FieldKind::ZStr { max_len: 64 };

@@ -23,6 +23,6 @@ protocol CHAT v0.1.0 {
     }
 
     message SimpleMessage {
-        string json_body : len(u32) `Json字符串消息体`;
+        string json_body `Json字符串消息体` : len(u32);
     }
 }

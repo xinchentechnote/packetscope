@@ -8,6 +8,7 @@ authors.workspace = true
 [dependencies]
 packet-model = { workspace = true }
 packet-framing = { workspace = true }
+bytes = { workspace = true }
 smol_str = { workspace = true }
 thiserror = { workspace = true }
 

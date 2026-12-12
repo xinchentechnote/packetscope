@@ -48,17 +48,17 @@ protocol SSE_ORDER v1.2.0 {
 
     message OrderRequest {
         SessionInfo session;
-        char[8] security_code : pad_right(' ') `证券代码`;
+        char[8] security_code `证券代码` : pad_right(' ');
         Side side `买卖方向`;
-        i64 price : scale(4), range(1, 999999999) `价格 N13(4)`;
-        u32 qty : range(1, 1000000) `数量`;
+        i64 price `价格 N13(4)` : scale(4), range(1, 999999999);
+        u32 qty `数量` : range(1, 1000000);
         u8 levels_len;
         repeat OrderLevel levels : count(levels_len) {   // 计数来源：兄弟字段
-            i64 px : scale(4) `档位价格`;
+            i64 px `档位价格` : scale(4);
             u32 qty `档位数量`;
         }
-        string note : len(u8) `备注`;                    // 内联前缀 -> 合成字段 note_len
-        zstring trader_memo : max(64) `内部备注（NUL 结尾）`;
+        string note `备注` : len(u8);                    // 内联前缀 -> 合成字段 note_len
+        zstring trader_memo `内部备注（NUL 结尾）` : max(64);
         checksum u16 crc : crc16 `校验和`;               // 覆盖 [0, 本字段偏移)
     }
 
@@ -66,15 +66,15 @@ protocol SSE_ORDER v1.2.0 {
         u32 orig_sequence `原消息序号`;
         char[8] security_code : pad_right(' ');
         Side side;
-        u8 reason : range(0, 9) `撤销原因`;
+        u8 reason `撤销原因` : range(0, 9);
     }
 
     message ExecutionReport {
         u32 sequence;
         u8 status `执行状态`;
         u64 cum_qty `累计成交量`;
-        i64 last_px : scale(4) `成交价格`;
+        i64 last_px `成交价格` : scale(4);
         u32 last_qty `成交数量`;
-        string text : len(u16), when(version >= 2) `说明（V2 起携带）`;
+        string text `说明（V2 起携带）` : len(u16), when(version >= 2);
     }
 }

@@ -8,15 +8,20 @@
 //! - 本 crate 只产出 [`schema::ProtocolSchema`]（编译产物）；
 //! - 解释执行在 `packet-parser`（消费 IR）；
 //! - PSL 字段声明风格刻意贴近 PacketDSL（fin-protoc），降低迁移成本；
-//!   Phase 7 另行提供 `.dsl` 导入器。
+//!   Phase 6 另行提供 `.dsl` 导入器。
 //!
-//! 状态：Phase 1 交付 IR 类型与错误模型；词法分析器 / 递归下降解析器 /
-//! 校验器在 Phase 4 交付。
+//! 语法规格冻结于 `docs/psl-spec.md` V1.0（P4 实现基线）。
 
+pub mod lexer;
+pub mod parser;
 pub mod schema;
+pub mod validate;
 
+pub use lexer::RESERVED;
+pub use parser::parse;
 pub use schema::{
-    ChecksumAlgo, ConstraintExpr, Coverage, DispatchDef, DispatchEntry, DslError, EnumDef,
-    EnumVariant, FieldDef, FieldKind, LenSource, PadSpec, ProtocolSchema, ScalarType,
-    SchemaVersion, StructDef, Transport,
+    BitFieldDef, ChecksumAlgo, CondExpr, CondOp, ConstraintExpr, DispatchDef, DispatchEntry,
+    DslError, EnumDef, EnumVariant, FieldDef, FieldKind, IntExpr, LenPrefixWidth, LenSource,
+    PadSpec, ProtocolSchema, ScalarType, SchemaVersion, StructDef, Transport,
 };
+pub use validate::validate;

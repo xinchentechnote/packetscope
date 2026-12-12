@@ -18,4 +18,4 @@ pub mod framer;
 pub mod spec;
 
 pub use framer::{FramedMessage, GapSpan, MessageFramer, ResyncAction};
-pub use spec::{FramingError, FramingSpec, LenExpr, LenWidth};
+pub use spec::{DEFAULT_MAX_FRAME_LEN, FramingError, FramingSpec, LenExpr, LenWidth};

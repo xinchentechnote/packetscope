@@ -80,7 +80,8 @@ field_def     ::= scalar_field | enum_or_struct_ref | string_field | zstr_field
                 | bits_field | checksum_field | pad_field | skip_field
                 | repeat_field | inline_object ;
 
-scalar_field     ::= int_type IDENT attrs? doc? ";" ;
+/* doc（反引号）紧贴字段名，先于属性 —— 与 PacketDSL 习惯一致 */
+scalar_field     ::= int_type IDENT doc? attrs? ";" ;
 enum_or_struct_ref::= IDENT IDENT attrs? doc? ";" ;            (* 类型名在前：Side side; *)
 inline_object    ::= IDENT IDENT? attrs? doc? "{" field_def* "}" ;  (* 内联对象，块结尾无分号 *)
 string_field     ::= "string" IDENT attrs? doc? ";" ;           (* 长度来源必须由 len(...) 给出 *)
@@ -97,6 +98,7 @@ repeat_elem      ::= int_type | "char" "[" DEC "]" | "string" | "zstring" | IDEN
 /* repeat 的块形式 = 内联定义元素结构；引用具名 struct 时无块 */
 
 /* ── 属性与表达式 ─────────────────────────────────────── */
+/* 属性列表跟在 doc 之后（checksum 字段的 algo 占用冒号位，doc 尾随） */
 attrs     ::= ":" attr ( "," attr )* ;
 attr      ::= IDENT [ "(" args ")" ] ;
 /* 标准属性：len(*) count(*) scale(N) range(lo,hi) pad_left(c) pad_right(c)
@@ -218,7 +220,7 @@ message M { Side side; SessionInfo session; }    // 枚举/结构引用同形：
 2. 引用可解析：enum/struct 引用存在；dispatch 字段 ∈ header；dispatch 目标存在；
    `default` 目标存在或 `raw`；len/count/when/range 表达式中的字段先声明且为整数。
 3. bits 宽度和 == 容器宽度；`repeat` count 源为整数；scale 仅整数标量；range lo ≤ hi。
-4. framing 卫兵：`min_len` ≥ 前缀偏移+宽度；`max_len` ≤ 16 MiB 上限；
+4. framing 卫兵：`max_len` ≤ 16 MiB 且 `max_len ≥ min_len`（「帧长 ≥ offset+width 才能读前缀」由 Framer 运行时保证）；
    `header_calc` 要求 header 静态布局（全定长、无 when、无变长字符串）。
 5. 递归禁止：struct 直接/间接自引用（深度遍历检测）。
 6. 枚举值不重复；`zstring` 必须带 `max(...)`；字段名非保留字。

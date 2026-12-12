@@ -2772,6 +2772,7 @@ dependencies = [
 name = "packet-dsl"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "packet-framing",
  "packet-model",
  "smol_str 0.3.7",
