@@ -1,0 +1,19 @@
+[package]
+name = "packet-integration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+# 跨 crate 集成测试容器（对应仓库顶层 tests/ 规划，roadmap §P2）。
+# 无 lib 逻辑：全部内容在 tests/ 下，由 cargo test --workspace 拾取。
+
+[dev-dependencies]
+packet-model = { workspace = true }
+packet-capture = { workspace = true }
+packet-decode = { workspace = true }
+packet-fixtures = { path = "../packet-fixtures" }
+
+[lints]
+workspace = true

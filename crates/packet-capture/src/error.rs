@@ -15,6 +15,12 @@ pub enum CaptureError {
     /// BPF 过滤表达式非法。
     #[error("BPF 过滤表达式非法: {0}")]
     InvalidFilter(String),
+    /// 抓包文件格式非法 / 无法识别（含文件中途损坏）。
+    #[error("文件格式错误: {0}")]
+    InvalidFileFormat(String),
+    /// 读取文件失败。
+    #[error("读取失败: {0}")]
+    Io(String),
 }
 
 #[cfg(test)]
@@ -27,5 +33,9 @@ mod tests {
         assert!(e.to_string().contains("en9"));
         let e = CaptureError::LibpcapUnavailable;
         assert!(e.to_string().contains("Npcap"));
+        let e = CaptureError::InvalidFileFormat("bad magic".into());
+        assert!(e.to_string().contains("bad magic"));
+        let e = CaptureError::Io("eof".into());
+        assert!(e.to_string().contains("eof"));
     }
 }

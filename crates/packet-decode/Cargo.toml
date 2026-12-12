@@ -6,8 +6,18 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+packet-model = { workspace = true }
 bytes = { workspace = true }
 smol_str = { workspace = true }
+
+[dev-dependencies]
+packet-fixtures = { path = "../packet-fixtures" }
+proptest = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "decode"
+harness = false
 
 [lints]
 workspace = true

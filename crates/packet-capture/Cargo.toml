@@ -10,6 +10,11 @@ packet-model = { workspace = true }
 bytes = { workspace = true }
 thiserror = { workspace = true }
 pcap = { workspace = true, optional = true }
+# 纯 Rust 的 pcapng 读取（离线分析无需 libpcap —— Windows 无 Npcap SDK 也可用）
+pcap-file = { workspace = true }
+
+[dev-dependencies]
+packet-fixtures = { path = "../packet-fixtures" }
 
 [features]
 default = ["libpcap"]

@@ -13,12 +13,25 @@ use crate::flags::TcpFlags;
 /// `transport` 为 `None` 且 `issues` 记录截断原因。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DecodedLayers {
+    /// 链路层（仅 Ethernet 封装时有值）。
+    pub link: Option<EthernetLayer>,
     /// 网络层（IPv4 / IPv6）。
     pub ip: Option<IpLayer>,
     /// 传输层（TCP / UDP）。
     pub transport: Option<TransportLayer>,
     /// 解码过程中发现的问题（截断 / 不支持 / 校验和错误）。
     pub issues: Vec<DecodeIssue>,
+}
+
+/// 以太网帧头信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EthernetLayer {
+    pub dst: [u8; 6],
+    pub src: [u8; 6],
+    /// 最终 ethertype（穿过 VLAN 标签后的上层协议类型）。
+    pub ethertype: u16,
+    /// 途经的 VLAN TCI 列表（802.1Q / Q-in-Q，按出现顺序）。
+    pub vlans: Vec<u16>,
 }
 
 /// 网络层信息（IPv4 与 IPv6 统一表示；具体版本由地址类型自证）。
@@ -30,6 +43,12 @@ pub struct IpLayer {
     pub protocol: IpProto,
     /// 头部之后被捕获到的字节数（截断时短于真实值）。
     pub captured_payload_len: u16,
+    /// TTL（IPv6 为 hop limit）。
+    pub ttl: u8,
+    /// IPv4 标识字段（IPv6 为 `None`）。
+    pub ident: Option<u16>,
+    /// 分片偏移（8 字节单位；IPv4 由 flags/frag 字段得出，IPv6 扩展头同）。
+    pub fragment_offset: u16,
 }
 
 /// IP 协议号。
@@ -82,6 +101,16 @@ pub enum TransportLayer {
     Udp(UdpLayer),
 }
 
+impl TransportLayer {
+    /// 端口对 `(源, 目的)`。
+    pub fn ports(&self) -> (u16, u16) {
+        match self {
+            Self::Tcp(t) => (t.src_port, t.dst_port),
+            Self::Udp(u) => (u.src_port, u.dst_port),
+        }
+    }
+}
+
 /// TCP 头部语义信息（Phase 3 重组的输入）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TcpLayer {
@@ -106,13 +135,18 @@ pub struct UdpLayer {
 }
 
 /// 解码问题（是数据，不是错误）。
+///
+/// 分类语义（analyze 退出码据此判定）：
+/// - [`DecodeIssue::Truncated`] / [`DecodeIssue::BadChecksum`] = 解析失败信号；
+/// - [`DecodeIssue::Unsupported`] = 信息性（ARP、IP 分片等正常但无法继续
+///   下钻的流量），不是失败。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeIssue {
     /// 层头部长于捕获数据，该层及以下未解码。
     Truncated { layer: SmolStr },
-    /// 不支持或无法继续解释的内容（如未知链路类型、非 IPv4/IPv6 的 ethertype）。
+    /// 不支持或无法继续解释的内容（如 ARP、非 IPv4/IPv6 ethertype、IP 分片）。
     Unsupported { reason: SmolStr },
-    /// 校验和不匹配（IPv4/TCP/UDP checksum）。
+    /// 校验和不匹配（IPv4 头部校验和等）。
     BadChecksum { layer: SmolStr },
 }
 
@@ -142,6 +176,7 @@ mod tests {
     #[test]
     fn empty_layers_is_neutral() {
         let d = DecodedLayers::default();
+        assert!(d.link.is_none());
         assert!(d.ip.is_none());
         assert!(d.transport.is_none());
         assert!(d.issues.is_empty());
@@ -149,5 +184,26 @@ mod tests {
             layer: SmolStr::from("TCP"),
         };
         assert!(issue.to_string().contains("TCP"));
+    }
+
+    #[test]
+    fn transport_ports_are_uniform() {
+        let tcp = TransportLayer::Tcp(TcpLayer {
+            src_port: 1,
+            dst_port: 2,
+            seq: 0,
+            ack: 0,
+            flags: TcpFlags::default(),
+            window: 0,
+            payload: Bytes::new(),
+        });
+        assert_eq!(tcp.ports(), (1, 2));
+        let udp = TransportLayer::Udp(UdpLayer {
+            src_port: 3,
+            dst_port: 4,
+            length: 8,
+            payload: Bytes::new(),
+        });
+        assert_eq!(udp.ports(), (3, 4));
     }
 }

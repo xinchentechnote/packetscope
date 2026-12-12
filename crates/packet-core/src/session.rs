@@ -6,11 +6,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use packet_decode::DecodedLayers;
 use packet_model::{CapturedPacket, DecodedMessage, FlowId, PacketId, TcpFlow, Timestamp};
 
 /// 分析会话。
 pub struct Session {
     packets: Vec<Arc<CapturedPacket>>,
+    /// 与 `packets` 平行的解码结果（`decoded[id-1]` 对应 `packets[id-1]`）。
+    decoded: Vec<Arc<DecodedLayers>>,
     /// `packets[id-1]` 的下标映射（与 `PacketId` 从 1 起的单调约定一致）。
     flows: BTreeMap<FlowId, TcpFlow>,
     messages: Vec<Arc<DecodedMessage>>,
@@ -28,6 +31,7 @@ impl Session {
     pub fn new() -> Self {
         Self {
             packets: Vec::new(),
+            decoded: Vec::new(),
             flows: BTreeMap::new(),
             messages: Vec::new(),
             first_timestamp: None,
@@ -46,13 +50,41 @@ impl Session {
             self.first_timestamp = Some(pkt.timestamp);
         }
         self.last_timestamp = Some(pkt.timestamp);
+        let decoded = Arc::new(packet_decode::decode(pkt.link_type, &pkt));
         self.packets.push(pkt);
+        self.decoded.push(decoded);
     }
 
     /// 按序号取报文（O(1)）。
     pub fn packet(&self, id: PacketId) -> Option<&Arc<CapturedPacket>> {
         let idx = id.0.checked_sub(1)? as usize;
         self.packets.get(idx).filter(|p| p.id == id)
+    }
+
+    /// 按序号取解码结果（O(1)；`decode` 在 `push_packet` 时同步完成）。
+    pub fn decoded(&self, id: PacketId) -> Option<&Arc<DecodedLayers>> {
+        let idx = id.0.checked_sub(1)? as usize;
+        self.decoded.get(idx).filter(|_| self.packet(id).is_some())
+    }
+
+    /// 全部解码结果（与 `packets` 等长）。
+    pub fn decoded_all(&self) -> &[Arc<DecodedLayers>] {
+        &self.decoded
+    }
+
+    /// 解析失败统计：`(truncated, bad_checksum, informational)`。
+    pub fn issue_stats(&self) -> (usize, usize, usize) {
+        let (mut t, mut c, mut u) = (0, 0, 0);
+        for d in &self.decoded {
+            for issue in &d.issues {
+                match issue {
+                    packet_decode::DecodeIssue::Truncated { .. } => t += 1,
+                    packet_decode::DecodeIssue::BadChecksum { .. } => c += 1,
+                    packet_decode::DecodeIssue::Unsupported { .. } => u += 1,
+                }
+            }
+        }
+        (t, c, u)
     }
 
     /// 全部报文（GUI 虚拟化列表的数据源）。
@@ -140,6 +172,9 @@ mod tests {
         assert_eq!(s.packet_count(), 2);
         assert_eq!(s.packet(PacketId(1)).map(|p| p.id), Some(PacketId(1)));
         assert!(s.packet(PacketId(3)).is_none()); // 越界
+        // 解码结果与报文平行产出（垃圾 4 字节帧 → Truncated issue）
+        assert_eq!(s.decoded_all().len(), 2);
+        assert!(!s.decoded(PacketId(1)).expect("decoded").issues.is_empty());
         assert_eq!(
             s.first_timestamp().map(|t| t.as_nanos()),
             Some(Timestamp::from_unix_micros(100).as_nanos())

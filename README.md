@@ -30,7 +30,7 @@ trait 接口、CLI/GUI 骨架、CI。阶段计划见架构文档 §16，权威�
 | --- | --- | --- |
 | P0 | 架构设计 | ✅ |
 | P1 | 项目骨架（本仓库当前状态） | ✅ |
-| P2 | PCAP 离线分析（CLI：L2-L4 解码 / analyze / decode） | ⬜ |
+| P2 | PCAP 离线分析（CLI：L2-L4 解码 / analyze / decode） | ✅ |
 | P3 | TCP Flow 与流重组（CLI：stream） | ⬜ |
 | P4 | DSL Framing 与字段解析引擎（CLI：validate / protocols） | ⬜ |
 | P5 | 实时抓包（CLI：capture） | ⬜ |
@@ -46,11 +46,15 @@ Windows 实时抓包需 [Npcap](https://npcap.com/)（含 SDK 才能以默认 fe
 # 列出网卡（Phase 1 即可用）
 cargo run -p packet-cli -- interfaces
 
-# CLI 全量命令视图（大部分命令标注了交付阶段）
-cargo run -p packet-cli -- --help
+# 离线分析（Phase 2）：报文表 / JSON 行 / 汇总统计（退出码 2 = 有解析失败）
+cargo run -p packet-cli -- analyze --input capture.pcap
+cargo run -p packet-cli -- analyze --input capture.pcapng --format json
 
-# 启动 GUI（Phase 1 为骨架窗口）
-cargo run -p packet-gui
+# 单包深解析（Phase 2）：层树 + 三栏 Hex
+cargo run -p packet-cli -- decode --input capture.pcap --packet-id 3
+
+# 其余命令（stream/capture/validate/...）标注了交付阶段
+cargo run -p packet-cli -- --help
 ```
 
 ## 开发

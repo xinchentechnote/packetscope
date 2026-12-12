@@ -23,21 +23,24 @@
 ## 当前状态
 
 - ✅ **P0 架构设计** —— `docs/architecture.md` V1.0/V1.1
-- ✅ **P1 项目骨架** —— commit `1b1f0bd` + `197f9bf`；14 crate；82 测试；
-  check/clippy(-D warnings)/fmt 全绿；CI 三平台（macOS/Linux/Windows）绿；
-  `packetscope interfaces` 实测可用
-- ⬜ P2 起待启动
+- ✅ **P1 项目骨架** —— commit `1b1f0bd` + `197f9bf` + `a48a9d9`（V1.1 路线）+
+  `6c39a0c`（PSL 规格）；CI 三平台绿
+- ✅ **P2 离线分析** —— 自研经典 pcap reader（纯 Rust，无 libpcap 依赖）+
+  pcapng（pcap-file）；Eth/VLAN/IPv4/IPv6/扩展头/TCP/UDP/Null/SLL 解码；
+  `analyze`/`decode` 实测可用；decode 基线 **21.6M pps**（performance.md）；
+  154 测试 + proptest + fuzz targets
+- ⬜ P3 起待启动
 
 ## 阶段详情
 
-### P2 离线分析（CLI）⬜
+### P2 离线分析（CLI）✅（2026-12-12）
 
 **目标**：`packetscope analyze` / `decode` 对 PCAP/PCAPNG 文件产出真实分析结果。
 
 | 项 | 内容 |
 | --- | --- |
-| 交付物 | `packet-capture` 离线源（libpcap `offline` 路径 + `pcap-file` 兜底）；`packet-decode` Ethernet/IPv4/IPv6/TCP/UDP 全量实现（永不失败 + issues）；CLI `analyze`（Text/JSON 表）/ `decode`（分层 + Hex）；decode fuzz target；criterion decode bench |
-| 验收 | 合成 fixture 解码断言全绿；fuzz 无 crash；`docs/performance.md` 发布 bench 基线（含环境） |
+| 交付物 | **实现偏离记录**：离线读取改为自研经典 pcap reader（`PcapFileSource`，任意 `Read`，µs/ns/大端全支持）—— libpcap offline 需要目标平台装 Npcap SDK，自研路径让 Windows 无 SDK 也能完整跑离线分析与全部离线测试（live 抓包仍走 libpcap）；pcapng 经 pcap-file 3.0（EPB，多接口，未知块跳过）；`open_offline` 魔数嗅探分派。decode：Eth+VLAN(Q-in-Q)/IPv4(校验和+分片)/IPv6(扩展头链+原子分片)/TCP/UDP + Null/SLL 链路；CLI `analyze`（Text 表/JSON 行 + 汇总统计 + 退出码 0/2）/ `decode`（层树 + 三栏 Hex + JSON）；criterion bench ×4；fuzz targets ×2（decode / offline_reader）|
+| 验收 | 合成 fixture 端到端断言全绿（pcap+pcapng）；proptest「任意输入不 panic / payload 有界」2048+1024 cases；**实测 decode 21.6M pps / 21.9 GB/s**（目标 1M pps，21 倍余量，见 performance.md）；退出码语义实测 |
 | 涉及 crate | packet-capture / packet-decode / packet-cli / packet-fixtures / packet-storage |
 
 ### P3 TCP 流（CLI）⬜

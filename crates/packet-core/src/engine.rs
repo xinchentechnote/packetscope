@@ -19,6 +19,11 @@ pub struct AnalysisEngine {
 }
 
 impl AnalysisEngine {
+    /// 默认配置 + 空注册表的便捷构造（CLI / 测试）。
+    pub fn new_default() -> Self {
+        Self::new(Config::default(), ProtocolRegistry::new())
+    }
+
     pub fn new(config: Config, registry: ProtocolRegistry) -> Self {
         Self {
             config,
@@ -64,8 +69,8 @@ impl AnalysisEngine {
 
     /// 离线分析：把报文源消费到 EOF。
     ///
-    /// Phase 1：仅收集原始报文到 Session；
-    /// Phase 2 起：decode → flow → reassembly → framing → parser 逐段接入。
+    /// P2：收集报文 + 逐包 L2-L4 解码（`Session::push_packet` 内完成）；
+    /// P3 起：flow → reassembly → framing → parser 逐段接入。
     pub fn run_offline(&mut self, mut source: Box<dyn CaptureSource>) -> Result<(), CoreError> {
         while let Some(pkt) = source.next_packet()? {
             self.session.push_packet(Arc::new(pkt));

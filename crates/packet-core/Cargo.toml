@@ -9,11 +9,13 @@ authors.workspace = true
 packet-model = { workspace = true }
 bytes = { workspace = true }
 packet-capture = { workspace = true, default-features = false }
+packet-decode = { workspace = true }
 packet-parser = { workspace = true }
 packet-framing = { workspace = true }
 packet-dsl = { workspace = true }
 packet-storage = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }
 tracing-subscriber = { workspace = true }

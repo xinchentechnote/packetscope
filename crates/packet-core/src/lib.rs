@@ -22,3 +22,5 @@ pub use engine::AnalysisEngine;
 pub use error::CoreError;
 pub use events::{CaptureEndReason, SessionEvent};
 pub use session::Session;
+
+pub mod export;

@@ -1,0 +1,41 @@
+[workspace]
+
+[package]
+name = "packetscope-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.packet-model]
+path = "../crates/packet-model"
+
+[dependencies.bytes]
+version = "1.12"
+
+[dependencies.packet-decode]
+path = "../crates/packet-decode"
+
+[dependencies.packet-capture]
+path = "../crates/packet-capture"
+default-features = false
+
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "offline_reader"
+path = "fuzz_targets/offline_reader.rs"
+test = false
+doc = false
+bench = false

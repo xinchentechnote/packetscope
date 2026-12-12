@@ -13,10 +13,16 @@
 //! 实时抓包落盘用 libpcap savefile（Phase 5，packet-storage）。
 //!
 //! 状态：Phase 1 交付经典 pcap 文件写入器与以太网帧构造器；
-//! IPv4 / TCP 报文构造器随 Phase 2 解码测试一起交付。
+//! Phase 2 追加 IPv4 / TCP / UDP 构造器（解码器测试与基准测试的数据源）。
 
 pub mod eth;
+pub mod ipv4;
 pub mod pcap;
+pub mod tcp;
 
-pub use eth::{ETHERTYPE_IPV4, MAC_BROADCAST, ethernet_frame};
+pub use eth::{ETHERTYPE_IPV4, MAC_BROADCAST, MAC_FIXTURE, ethernet_frame};
+pub use ipv4::{IPPROTO_TCP, IPPROTO_UDP, Ipv4Options, ipv4_packet};
 pub use pcap::{PcapFileWriter, build_pcap_bytes};
+pub use tcp::{
+    tcp_over_ipv4_over_ethernet, tcp_segment, udp_datagram, udp_over_ipv4_over_ethernet,
+};

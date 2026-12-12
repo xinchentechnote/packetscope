@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 packet-core = { workspace = true, default-features = false }
+packet-model = { workspace = true }
 packet-capture = { workspace = true, default-features = false }
 clap = { workspace = true }
 anyhow = { workspace = true }
