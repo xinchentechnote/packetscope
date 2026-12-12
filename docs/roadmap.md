@@ -54,9 +54,14 @@
 
 **目标**：PSL Schema 驱动的两阶段解析全链路。
 
+> **语法设计已提前完成**：`docs/psl-spec.md` V1.0 已冻结（词法 / EBNF /
+> 语义细则 / 校验清单 / 决策记录 D1-D10），IR（packet-dsl）已补齐对应表达力
+> （bits / zstring / 枚举引用 / when / dispatch 兜底 / 表达式）。
+> P4 的任务是实现：lexer / parser / validator / 运行时 —— 规格不再演进。
+
 | 项 | 内容 |
 | --- | --- |
-| 交付物 | PSL lexer/递归下降 parser/校验器（`packet-dsl`）；六种 Framer 实现（`packet-framing`）；FieldProgram 解释器 + dispatch（`packet-parser`）；`validate` / `protocols` 命令；示例协议（chat / tcp-demo / sse_order）；dsl/framer fuzz |
+| 交付物 | PSL lexer/递归下降 parser/校验器（按 psl-spec.md 实现，`packet-dsl`）；六种 Framer 实现（`packet-framing`）；FieldProgram 解释器 + dispatch（`packet-parser`）；`validate` / `protocols` 命令；示例协议（chat / sse_order 已就绪，`validate` 的第一批用例）；dsl/framer fuzz |
 | 验收 | 示例 pcap → 字段树与偏移断言（数据层：`offset+len ⊆ frame`）；interpreter bench；错误 DSL / 残缺数据不 panic |
 | 涉及 crate | packet-dsl / packet-framing / packet-parser / packet-filter / packet-cli |
 

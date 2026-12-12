@@ -113,6 +113,7 @@ mod tests {
                     },
                     display: DisplayHint::Auto,
                     constraint: None,
+                    when: None,
                     doc: None,
                 }],
             },

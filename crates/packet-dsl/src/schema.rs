@@ -102,6 +102,9 @@ pub struct FieldDef {
     pub kind: FieldKind,
     pub display: DisplayHint,
     pub constraint: Option<ConstraintExpr>,
+    /// 存在条件 `when(...)`（PSL 规格 §5.3）：为假时字段缺席，
+    /// 不产生 `FieldValue::Null` 节点（字段树与字节一一对应）。
+    pub when: Option<CondExpr>,
     /// 文档注释（原样进 GUI tooltip）。
     pub doc: Option<SmolStr>,
 }
@@ -114,10 +117,25 @@ pub enum FieldKind {
         ft: ScalarType,
         endian: Option<Endian>,
     },
+    /// 枚举类型引用（`Side side;`，类型名引用 `enums` 表）。
+    EnumRef {
+        enum_name: String,
+        base: ScalarType,
+        endian: Option<Endian>,
+    },
     /// 定长字符串（`char[n]`），可声明填充。
     FixStr { len: u32, pad: Option<PadSpec> },
-    /// 变长字符串（`string`），长度来源由 `len` 声明。
+    /// 变长字符串（`string : len(...)`），长度来源由 `len` 声明。
     VarStr { len: LenSource },
+    /// NUL 结尾字符串（`zstring : max(n)`）；`max_len` 为无 NUL 时的扫描卫兵。
+    ZStr { max_len: u32 },
+    /// 位组（`bits u8 flags { bit[1] a; ... }`）：容器 + 位字段序列。
+    Bits {
+        container: ScalarType,
+        /// 默认 msb_first（网络字节序读取方向）；硬件风格用 `lsb_first` 翻转。
+        lsb_first: bool,
+        fields: Vec<BitFieldDef>,
+    },
     /// 数组 / 重复组。
     Repeat {
         elem: Box<FieldDef>,
@@ -125,7 +143,7 @@ pub enum FieldKind {
     },
     /// 引用共享结构（MetaData / struct）。
     Nested { struct_name: String },
-    /// 校验和字段（cover 声明覆盖区间，Phase 4 计算并比对）。
+    /// 校验和字段（coverage 声明覆盖区间，Phase 4 计算并比对）。
     Checksum {
         algo: ChecksumAlgo,
         coverage: Coverage,
@@ -134,6 +152,15 @@ pub enum FieldKind {
     Skip { len: u32 },
     /// 填充 N 字节。
     Pad { len: u32 },
+}
+
+/// 位组内的位字段（PSL 规格 §5.4）。宽度之和必须等于容器宽度（校验期检查）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BitFieldDef {
+    pub name: SmolStr,
+    /// 位宽（1..=64）。
+    pub width: u8,
+    pub display: DisplayHint,
 }
 
 /// 标量类型（与 PacketDSL 类型集合对齐）。
@@ -195,6 +222,57 @@ pub enum LenPrefixWidth {
     U64,
 }
 
+/// 整数表达式（PSL 规格 §7）：framing `total`、`len()/count()` 引用、`when` 条件共用。
+/// 刻意只有加法与标量乘法 —— 长度域非负（决策 D7）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum IntExpr {
+    Const(u64),
+    /// 字段引用，可为点分路径（`flags.priority`、`body.levels_len`）。
+    Field(SmolStr),
+    /// 内建伪字段：当前帧剩余字节数（仅 `when` 中可用）。
+    Remaining,
+    Add(Box<Self>, Box<Self>),
+    Mul(Box<Self>, u64),
+}
+
+/// 条件表达式：比较 + 布尔组合；不允许裸整数当布尔。
+#[derive(Debug, Clone, PartialEq)]
+pub enum CondExpr {
+    Cmp {
+        lhs: IntExpr,
+        op: CondOp,
+        rhs: IntExpr,
+    },
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+    Not(Box<Self>),
+}
+
+/// 条件比较运算符。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CondOp {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+impl std::fmt::Display for CondOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+        };
+        f.write_str(s)
+    }
+}
+
 /// 消息类型分派表。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DispatchDef {
@@ -202,6 +280,10 @@ pub struct DispatchDef {
     pub field: SmolStr,
     /// 值集合 → 目标消息变体名。
     pub entries: Vec<DispatchEntry>,
+    /// 未命中时的目标。`None` = 内建 raw 行为（仅解析头部，payload 整体
+    /// 作为原始字段，`type_name = "Unknown"` —— 分析器永不因协议演进丢消息，
+    /// PSL 规格 §6/D5）；`Some(name)` = 具名兜底变体。
+    pub default: Option<String>,
 }
 
 /// 分派表条目（一条映射多个值，对应 PacketDSL 的 `match ... { [1,2,3] : X }`）。
@@ -292,6 +374,7 @@ mod tests {
                     },
                     display: DisplayHint::Auto,
                     constraint: None,
+                    when: None,
                     doc: Some(SmolStr::from("消息类型")),
                 },
                 FieldDef {
@@ -302,12 +385,14 @@ mod tests {
                     },
                     display: DisplayHint::Auto,
                     constraint: None,
+                    when: None,
                     doc: None,
                 },
             ],
         };
         let dispatch = DispatchDef {
             field: SmolStr::from("msg_type"),
+            default: None,
             entries: vec![
                 DispatchEntry {
                     values: vec![4],
@@ -347,6 +432,7 @@ mod tests {
                             },
                             display: DisplayHint::Auto,
                             constraint: None,
+                            when: None,
                             doc: Some(SmolStr::from("唯一订单号")),
                         }],
                     },
@@ -393,6 +479,94 @@ mod tests {
         };
         assert_eq!(v.to_string(), "v1.2.0");
         assert_eq!(Transport::Tcp.to_string(), "TCP");
+    }
+
+    /// 规格表达力验证：PSL 旗舰示例（sse_order.psl）的每个构造都能落进 IR ——
+    /// bits 位组、枚举引用、zstring 卫兵、when 条件、dispatch 兜底、
+    /// repeat 计数字段来源。这是「规格可落地、非伪代码」的直接证据。
+    #[test]
+    fn flagship_constructs_are_representable() {
+        // bits u8 flags { bit[1] compressed; bit[3] priority; bit[4] reserved; }
+        let flags = FieldKind::Bits {
+            container: ScalarType::U8,
+            lsb_first: false,
+            fields: vec![
+                BitFieldDef {
+                    name: SmolStr::from("compressed"),
+                    width: 1,
+                    display: DisplayHint::Auto,
+                },
+                BitFieldDef {
+                    name: SmolStr::from("priority"),
+                    width: 3,
+                    display: DisplayHint::Auto,
+                },
+                BitFieldDef {
+                    name: SmolStr::from("reserved"),
+                    width: 4,
+                    display: DisplayHint::Auto,
+                },
+            ],
+        };
+        match &flags {
+            FieldKind::Bits {
+                container, fields, ..
+            } => {
+                assert_eq!(container.width(), 1);
+                let sum: u16 = fields.iter().map(|f| u16::from(f.width)).sum();
+                assert_eq!(sum, 8, "位宽之和必须等于容器宽度（校验期检查的不变式）");
+            }
+            _ => unreachable!("flags must be a Bits field"),
+        }
+
+        // Side side; —— 枚举引用字段
+        let side = FieldKind::EnumRef {
+            enum_name: "Side".into(),
+            base: ScalarType::Char,
+            endian: None,
+        };
+        assert!(matches!(side, FieldKind::EnumRef { .. }));
+
+        // zstring trader_memo : max(64);
+        let memo = FieldKind::ZStr { max_len: 64 };
+        assert!(matches!(memo, FieldKind::ZStr { max_len: 64 }));
+
+        // when(version >= 2) —— 条件表达式
+        let when = CondExpr::Cmp {
+            lhs: IntExpr::Field(SmolStr::from("version")),
+            op: CondOp::Ge,
+            rhs: IntExpr::Const(2),
+        };
+        assert_eq!(
+            when,
+            CondExpr::Cmp {
+                lhs: IntExpr::Field(SmolStr::from("version")),
+                op: CondOp::Ge,
+                rhs: IntExpr::Const(2),
+            }
+        );
+
+        // dispatch default => raw; —— None 语义
+        let dispatch = DispatchDef {
+            field: SmolStr::from("msg_type"),
+            default: None,
+            entries: vec![],
+        };
+        assert!(dispatch.default.is_none(), "None = 内建 raw 兜底行为");
+
+        // repeat ... : count(levels_len) —— 兄弟字段计数
+        let count = LenSource::Field("levels_len".into());
+        assert!(matches!(count, LenSource::Field(_)));
+
+        // framing total 表达式：body_len * 2 + 16
+        let total = IntExpr::Add(
+            Box::new(IntExpr::Mul(
+                Box::new(IntExpr::Field(SmolStr::from("body_len"))),
+                2,
+            )),
+            Box::new(IntExpr::Const(16)),
+        );
+        assert!(matches!(total, IntExpr::Add(_, _)));
     }
 
     #[test]

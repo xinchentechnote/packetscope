@@ -1,11 +1,12 @@
-// PacketScope Schema Language (PSL) 示例 —— CHAT 演示协议。
+// PacketScope Schema Language (PSL) 示例 —— CHAT 演示协议（最小形态）。
 // 对应 fin-protoc 的 examples/chat.dsl，展示 PSL 与 PacketDSL 的映射关系。
 //
 // 注意：PSL 词法/语法/语义校验在 Phase 4 交付；本文件目前仅作为
-// 目标形态的设计参考（docs/architecture.md §7.1），尚不可被解析加载。
+// 目标形态的设计参考（docs/psl-spec.md），尚不可被解析加载。
 
 protocol CHAT v0.1.0 {
     transport tcp;
+    bind 8080;                        // fin-protoc 的 Lua 生成器将 chat 绑定到 8080
     endian little;
 
     framing length_prefix {

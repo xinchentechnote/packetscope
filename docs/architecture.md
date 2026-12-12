@@ -418,7 +418,11 @@ push_segment(seq, payload):
 
 ## 7. 协议 Schema（PSL）与解析引擎
 
-### 7.1 PSL 语法草案（示例即规格）
+### 7.1 PSL 语法（V1.0 规格已冻结，完整规格见 [psl-spec.md](psl-spec.md)）
+
+> 本节保留设计草案形态；**词法 / EBNF / 逐条语义 / 校验清单 / 决策记录
+> D1-D10 已冻结于 `docs/psl-spec.md` V1.0**（2026-12-12，P4 实现基线）。
+> 旗舰示例 `protocols/examples/sse_order.psl` 覆盖全部主要构造。
 
 ```text
 // protocols/examples/sse_order.psl —— 与需求示例对应
@@ -728,7 +732,7 @@ P7 在冻结内核之上补齐图形界面。
 | TCP 重组边界情况正确性（回绕/重叠/复用） | 高 | §6.3 限制声明 + property/fuzz + 合成 fixture 全覆盖；不声称「协议栈级」正确 |
 | pcapng 写入缺失（libpcap 只写经典 pcap） | 中 | V1 明示只写经典 pcap；P7 评估独立 writer |
 | Windows/Npcap 环境差异 | 中 | capture 特性门控 + CI 只测离线；live Windows 手动清单 |
-| PSL 范围蔓延（长出一门大语言） | 中 | 语法锚定 §7.1 草案；新特性必须先过「能否用现有 6 framing + 指令集表达」评审 |
+| PSL 范围蔓延（长出一门大语言） | 中 | **已冻结 `docs/psl-spec.md` V1.0**；新特性必须先过「能否用现有 6 framing + 指令集表达」评审并走规格修订 |
 | GUI 大数据量卡顿 | 中 | 惰性 detail + 虚拟化自 P2 起就是设计约束；P6 前置 10 万包压测 |
 | Schema 解释性能不达标 | 低 | FieldProgram 已是低开销形态；不达标再评估 per-schema 闭包编译（接口已隔离） |
 | fin-protoc `.dsl` 语法演进导致 importer 漂移 | 低 | importer 按 grammar 文件锁定；仅 P7 交付 |

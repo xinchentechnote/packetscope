@@ -113,11 +113,13 @@ mod tests {
                     },
                     display: packet_model::DisplayHint::Auto,
                     constraint: None,
+                    when: None,
                     doc: None,
                 }],
             },
             dispatch: Some(DispatchDef {
                 field: SmolStr::from("msg_type"),
+                default: None,
                 entries: vec![DispatchEntry {
                     values: vec![1],
                     target: "SimpleMessage".into(),

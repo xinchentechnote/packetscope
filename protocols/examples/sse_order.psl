@@ -1,0 +1,80 @@
+// PSL 旗舰示例：SSE_ORDER —— 覆盖规格主要能力（docs/psl-spec.md V1.0）。
+//
+// 能力清单：length_prefix framing / bits 位组 / enum 引用 / struct 引用 /
+// scale 定点价格 / range 约束 / repeat 计数字段 + 内联元素结构 / zstring /
+// checksum / default raw 兜底。
+//
+// 状态：Phase 4 起可被 `packetscope validate` 校验加载；当前为规格冻结的
+// 目标形态参考（与 chat.psl 同为 parser 的第一个验收用例）。
+
+protocol SSE_ORDER v1.2.0 {
+    transport tcp;
+    bind 9001, 9002;             // 端口提示：自动绑定，用户可覆盖
+    endian big;                  // 协议默认字节序，字段级可用 endian(...) 覆盖
+
+    framing length_prefix {
+        field total_length at 0 : u32;   // 长度前缀本身是字段树中的具名字段
+        includes_header true;            // total_length 含前缀自身在内的整帧长度
+        max_len 1048576;                 // 卫兵：防畸形长度字段的内存放大
+    }
+
+    header {
+        u16 msg_type `消息类型`;
+        u16 version `协议版本`;
+        u32 sequence `消息序号`;
+        bits u8 flags {
+            bit[1] compressed `压缩标志`;
+            bit[3] priority `优先级`;
+            bit[4] reserved;
+        }
+    }
+
+    dispatch msg_type {
+        0x1001 => OrderRequest;
+        0x1002 => CancelRequest;
+        0x2001, 0x2002 => ExecutionReport;   // 多值共映射
+        default => raw;                       // 未知类型：仅头部 + 原始 payload
+    }
+
+    enum Side : char {
+        'B' => Buy;
+        'S' => Sell;
+    }
+
+    struct SessionInfo {                        // 共享结构（≈ PacketDSL MetaData）
+        char[20] sender_comp_id `发送方代码` : pad_right(' ');
+        char[20] target_comp_id `接收方代码` : pad_right(' ');
+    }
+
+    message OrderRequest {
+        SessionInfo session;
+        char[8] security_code : pad_right(' ') `证券代码`;
+        Side side `买卖方向`;
+        i64 price : scale(4), range(1, 999999999) `价格 N13(4)`;
+        u32 qty : range(1, 1000000) `数量`;
+        u8 levels_len;
+        repeat OrderLevel levels : count(levels_len) {   // 计数来源：兄弟字段
+            i64 px : scale(4) `档位价格`;
+            u32 qty `档位数量`;
+        }
+        string note : len(u8) `备注`;                    // 内联前缀 -> 合成字段 note_len
+        zstring trader_memo : max(64) `内部备注（NUL 结尾）`;
+        checksum u16 crc : crc16 `校验和`;               // 覆盖 [0, 本字段偏移)
+    }
+
+    message CancelRequest {
+        u32 orig_sequence `原消息序号`;
+        char[8] security_code : pad_right(' ');
+        Side side;
+        u8 reason : range(0, 9) `撤销原因`;
+    }
+
+    message ExecutionReport {
+        u32 sequence;
+        u8 status `执行状态`;
+        u64 cum_qty `累计成交量`;
+        i64 last_px : scale(4) `成交价格`;
+        u32 last_qty `成交数量`;
+        string text : len(u16), when(version >= 2) `说明（V2 起携带）`;
+    }
+}
