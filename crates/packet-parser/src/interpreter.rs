@@ -36,16 +36,18 @@ pub fn run(
     program: &FieldProgram,
     frame: &Bytes,
     start_offset: u32,
+    inherited_scalars: &BTreeMap<String, u64>,
     schema_enums: &BTreeMap<String, packet_dsl::EnumDef>,
-) -> Result<(FieldTree, u32), ParseFailure> {
+) -> Result<(FieldTree, u32, BTreeMap<String, u64>), ParseFailure> {
     let mut ctx = Ctx {
         frame,
         offset: start_offset,
-        scalars: BTreeMap::new(),
+        scalars: inherited_scalars.clone(),
         fields: Vec::new(),
         path: Vec::new(),
         error: None,
         group_start: Vec::new(),
+        group_name: Vec::new(),
     };
     run_range(
         program.insts.clone(),
@@ -55,7 +57,8 @@ pub fn run(
         schema_enums,
     )?;
     let end = ctx.offset;
-    finish(ctx).map(|t| (t, end))
+    let scalars = std::mem::take(&mut ctx.scalars);
+    finish(ctx).map(|t| (t, end, scalars))
 }
 
 /// 解释指令区间 `[from, to)`。
@@ -279,11 +282,13 @@ fn run_range(
                 let mut bit_cursor = if *lsb_first { 0u32 } else { w as u32 * 8 };
                 for (bname, bwidth, bdisplay) in bits {
                     let bw = u32::from(*bwidth);
-                    if *lsb_first {
-                        bit_cursor += bw;
-                    }
-                    let hi = bit_cursor;
-                    let lo = hi - bw;
+                    // msb_first：从容器最高位向低分配（游标 = 当前区间 hi）；
+                    // lsb_first：从最低位向高分配（游标 = 当前区间 lo）
+                    let (lo, hi) = if *lsb_first {
+                        (bit_cursor, bit_cursor + bw)
+                    } else {
+                        (bit_cursor - bw, bit_cursor)
+                    };
                     let mask = if bw >= 64 { u64::MAX } else { (1u64 << bw) - 1 };
                     let bv = (container_u64 >> lo) & mask;
                     let bpath = ctx.path_of(&format!("{name}.{bname}"));
@@ -300,9 +305,7 @@ fn run_range(
                         children: Vec::new(),
                     });
                     ctx.scalars.insert(format!("{name}.{bname}"), bv);
-                    if !*lsb_first {
-                        bit_cursor -= bw;
-                    }
+                    bit_cursor = hi;
                 }
                 let (off, path) = (ctx.offset, ctx.path_of(name));
                 ctx.fields.push(DecodedField {
@@ -339,6 +342,13 @@ fn run_range(
                 };
                 let computed =
                     compute_checksum(*algo, &ctx.frame[calc_start as usize..ctx.offset as usize]);
+                eprintln!(
+                    "DBG chk {} start={} end={} computed={computed:#06X} expected={:#06X}",
+                    name,
+                    calc_start,
+                    ctx.offset,
+                    expected.as_u64().unwrap_or(0)
+                );
                 let status = if computed == expected.as_u64().unwrap_or(u64::MAX) {
                     FieldStatus::Ok
                 } else {
@@ -405,21 +415,19 @@ fn run_range(
                     ip = *end_ip; // count 来源缺失：repeat 缺席
                     continue;
                 };
-                let children = Vec::new();
+                // 元素字段追加到共享 ctx.fields；循环后 drain 为 children
+                let fields_start = ctx.fields.len();
                 for i in 0..n {
                     ctx.path.push(format!("{name}[{i}]"));
                     let sub = run_range(insts.clone(), ctx, ip + 1, *end_ip, schema_enums);
                     ctx.path.pop();
-                    match sub {
-                        Ok(()) => {}
-                        Err(_) => break, // 元素失败：停止重复（已产出保留）
+                    if sub.is_err() {
+                        break; // 元素失败：停止重复（已产出保留）
                     }
                 }
+                let children: Vec<DecodedField> = ctx.fields.drain(fields_start..).collect();
                 let (off, path) = (
-                    children
-                        .first()
-                        .map(|c: &DecodedField| c.offset)
-                        .unwrap_or(ctx.offset),
+                    children.first().map(|c| c.offset).unwrap_or(ctx.offset),
                     ctx.path_of(name),
                 );
                 ctx.fields.push(DecodedField {
@@ -453,17 +461,18 @@ fn run_range(
             }
             Inst::GroupOpen { name } => {
                 ctx.path.push(name.clone());
-                // 折叠标记：记录当前字段数
+                // 折叠标记：记录当前字段数与组名（组字段名 = 组名）
                 ctx.group_start.push(ctx.fields.len());
+                ctx.group_name.push(name.clone());
             }
             Inst::GroupClose => {
-                if let Some(start) = ctx.group_start.pop() {
+                if let (Some(start), Some(gname)) = (ctx.group_start.pop(), ctx.group_name.pop()) {
                     let children: Vec<DecodedField> = ctx.fields.drain(start..).collect();
                     ctx.path.pop();
                     if let Some(first) = children.first() {
                         ctx.fields.push(DecodedField {
-                            name: first.name.clone(),
-                            path: first.path.clone(),
+                            name: SmolStr::from(gname.as_str()),
+                            path: ctx.path_of(&gname),
                             value: FieldValue::Null,
                             offset: first.offset,
                             length: 0,
@@ -490,6 +499,7 @@ struct Ctx<'a> {
     path: Vec<String>,
     error: Option<(u32, String)>,
     group_start: Vec<usize>,
+    group_name: Vec<String>,
 }
 
 impl Ctx<'_> {

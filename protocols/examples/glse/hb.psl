@@ -1,0 +1,27 @@
+// GLSE_HB —— 冰川交易所定长心跳（虚构）。
+// 覆盖语法：fixed framing、string : len(常量)（常量长度来源）、
+// char 标量、range、add 校验、little endian 第二例。
+
+protocol GLSE_HB v1.0.0 {
+    transport tcp;
+    bind 33001;
+    endian little;
+
+    framing fixed {
+        len 22;
+    }
+
+    header {
+        u32 seq `心跳序号`;
+        u32 send_ms `发送毫秒`;
+    }
+
+    message Heartbeat {
+        u8 load_pct `负载百分比` : range(0, 100);
+        pad 3 `对齐`;
+        char channel `通道标识`;
+        string tag `节点标签` : len(3);
+        skip 4 `保留`;
+        checksum u16 sum : add `16 位累加和（覆盖 [0, 本字段偏移)）`;
+    }
+}

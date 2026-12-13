@@ -576,17 +576,16 @@ impl Parser {
                     }
                 }
                 self.expect(&Tok::RBrace, "'}'")?;
-                self.expect(&Tok::Semicolon, "';'")?;
+                let _ = self.eat(&Tok::Semicolon);
                 let Some(body) = expr else {
                     return self.err("header_calc 需要 'total = <表达式>;'");
                 };
+                // 用户表达式即完整帧长（psl-spec §4：total = body_len * 4 + 12），
+                // 不再隐式叠加 header_len
                 Ok((
                     FramingSpec::HeaderCalc {
                         header_len,
-                        expr: int_expr_to_len_expr(IntExpr::Add(
-                            Box::new(body),
-                            Box::new(IntExpr::Const(header_len as u64)),
-                        )),
+                        expr: int_expr_to_len_expr(body),
                         max_len,
                     },
                     None,
@@ -752,13 +751,14 @@ impl Parser {
                 self.advance();
                 let elem_kind = self.parse_repeat_elem()?;
                 let (name, _, _) = self.expect_ident()?;
-                let doc = self.take_doc()?;
+                let _doc = self.take_doc()?;
                 let attrs = self.parse_attrs()?;
                 let count = attrs.count.clone().ok_or_else(|| DslError::Validation {
                     message: format!("repeat 字段 {name} 缺少 count(...) 属性"),
                 })?;
-                // 块形式：内联元素结构（自动提升 struct）
-                let elem_kind = if matches!(self.peek(), Tok::LBrace) {
+                // 块形式判断须在解析前记录（块结束后 peek 已是下一字段）
+                let has_block = matches!(self.peek(), Tok::LBrace);
+                let elem_kind = if has_block {
                     self.advance();
                     let fields = self.parse_fields_until_rbrace()?;
                     let struct_name = format!("{name}Item");
@@ -770,7 +770,10 @@ impl Parser {
                 } else {
                     elem_kind
                 };
-                let _ = doc;
+                // 非块形式（标量/引用元素）以 ';' 结尾；块形式由 '}' 收口
+                if !has_block {
+                    self.expect(&Tok::Semicolon, "';'")?;
+                }
                 Ok(FieldDef {
                     name: SmolStr::new(name.clone()),
                     kind: FieldKind::Repeat {
@@ -1205,7 +1208,18 @@ impl Parser {
         }
         match self.advance().tok {
             Tok::Num(n) => Ok(IntExpr::Const(n)),
-            Tok::Ident(s) => Ok(IntExpr::Field(s)),
+            Tok::Char(c) => Ok(IntExpr::Const(c as u64)), // 枚举 char 比较（'C' 等）
+            Tok::Ident(s) => {
+                // 点分路径（规格 §7 field_ref：flags.priority 等 bits 子字段）
+                let mut path = s.to_string();
+                while self.peek() == &Tok::Dot {
+                    self.advance();
+                    let (seg, _, _) = self.expect_ident()?;
+                    path.push('.');
+                    path.push_str(&seg);
+                }
+                Ok(IntExpr::Field(SmolStr::from(path)))
+            }
             other => Err(DslError::Parse {
                 line,
                 col,

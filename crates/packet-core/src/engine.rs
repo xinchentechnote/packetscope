@@ -29,6 +29,8 @@ pub struct AnalysisEngine {
     framers: BTreeMap<(u64, u8), Box<dyn packet_framing::MessageFramer>>,
     /// 消息 ID 分配器（Session.messages 与之一一对应）。
     next_message_id: u64,
+    /// UDP per_datagram framer（无流语义，单一实例）。
+    udp_framer: Option<Option<Box<dyn packet_framing::MessageFramer>>>,
     /// capture 统计终值（live 结束时由 Done 标记写入）。
     final_capture_stats: Option<packet_capture::CaptureStats>,
 }
@@ -49,6 +51,7 @@ impl AnalysisEngine {
             framers: BTreeMap::new(),
             next_message_id: 1,
             final_capture_stats: None,
+            udp_framer: None,
         }
     }
 
@@ -206,20 +209,70 @@ impl AnalysisEngine {
         Ok(())
     }
 
-    /// 单包入库 + pipeline（decode → flow → framer）；live/offline 共用路径。
+    /// 单包入库 + pipeline（decode → flow/framer）；live/offline 共用路径。
+    /// TCP 走流表 + 双向重组；UDP 走 per_datagram 直通 framer（无流语义）。
     pub fn ingest_packet(&mut self, pkt: &packet_model::CapturedPacket) {
         let id = pkt.id;
         self.session.push_packet(Arc::new(pkt.clone()));
         let layers = self.session.decoded(id).cloned().unwrap_or_default();
-        if let Some(TransportLayer::Tcp(tcp)) = &layers.transport
-            && let Some(ip) = &layers.ip
-        {
-            let src = IpEndpoint::new(ip.src, tcp.src_port);
-            let dst = IpEndpoint::new(ip.dst, tcp.dst_port);
-            if let Some(pkt_ref) = self.session.packet(id) {
-                let events = self.flow_engine.on_tcp_packet(pkt_ref, tcp, src, dst);
-                self.handle_flow_events(events);
+        eprintln!(
+            "DBG ingest id={id} tcp={} udp={} ip={} payload_len={}",
+            matches!(
+                layers.transport,
+                Some(packet_decode::TransportLayer::Tcp(_))
+            ),
+            matches!(
+                layers.transport,
+                Some(packet_decode::TransportLayer::Udp(_))
+            ),
+            layers.ip.is_some(),
+            layers
+                .transport
+                .as_ref()
+                .map(|t| match t {
+                    packet_decode::TransportLayer::Tcp(t) => t.payload.len(),
+                    packet_decode::TransportLayer::Udp(u) => u.payload.len(),
+                })
+                .unwrap_or(0),
+        );
+        match (&layers.transport, &layers.ip) {
+            (Some(TransportLayer::Tcp(tcp)), Some(ip)) => {
+                let src = IpEndpoint::new(ip.src, tcp.src_port);
+                let dst = IpEndpoint::new(ip.dst, tcp.dst_port);
+                if let Some(pkt_ref) = self.session.packet(id) {
+                    let events = self.flow_engine.on_tcp_packet(pkt_ref, tcp, src, dst);
+                    self.handle_flow_events(events);
+                }
             }
+            (Some(TransportLayer::Udp(udp)), Some(_ip)) => {
+                // UDP：per_datagram 协议一报文一消息（无流语义；
+                // framer 无状态，单一实例复用）
+                if let Some(analyzer) = self.analyzer.clone()
+                    && analyzer.transport() == packet_dsl::Transport::Udp
+                {
+                    let framer = self
+                        .udp_framer
+                        .get_or_insert_with(|| analyzer.build_framer().ok());
+                    if let Some(f) = framer {
+                        let mut messages = Vec::new();
+                        f.on_data(
+                            &udp.payload,
+                            0,
+                            packet_model::PacketSpan::single(id),
+                            &mut messages,
+                        );
+                        for m in messages {
+                            self.push_decoded_message(
+                                analyzer.as_ref(),
+                                packet_model::FlowId(0),
+                                packet_model::Direction::ClientToServer,
+                                m,
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

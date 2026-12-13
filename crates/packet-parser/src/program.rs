@@ -279,12 +279,11 @@ impl<'a> ProgramCompiler<'a> {
             }
         }
         if f.when.is_some() {
-            // 条件为假 → 跳过整个字段（含 repeat 块）
+            // 条件为假 → 跳到字段结束（else_ip 已回填到此处；不再需要 Jump 占位）
             let else_ip = out.len();
             if let Some(Inst::Cond { else_ip: slot, .. }) = out.get_mut(cond_ip) {
                 *slot = else_ip;
             }
-            out.push(Inst::Jump { target: usize::MAX }); // 占位：无操作（跳转由 Cond 完成）
         }
     }
 

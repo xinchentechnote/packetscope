@@ -10,6 +10,7 @@ publish = false
 # 无 lib 逻辑：全部内容在 tests/ 下，由 cargo test --workspace 拾取。
 
 [dev-dependencies]
+bytes = { workspace = true }
 packet-model = { workspace = true }
 packet-capture = { workspace = true }
 packet-decode = { workspace = true }

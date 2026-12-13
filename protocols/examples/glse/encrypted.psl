@@ -1,0 +1,22 @@
+// GLSE_ENCRYPTED —— 自定义框定示例（framing custom 语法覆盖）。
+// Framer 构建返回 Unsupported（注册表在 Phase 6 插件接口提供），
+// 本文件验证 framing custom 的语法解析与校验路径。
+
+protocol GLSE_ENCRYPTED v0.9.0 {
+    transport tcp;
+    bind 34001;
+    endian big;
+
+    framing custom {
+        impl "glse-aes-framer-v1";
+    }
+
+    header {
+        u16 magic;
+    }
+
+    message Encrypted {
+        u32 payload_len;
+        checksum u32 crc : crc32;
+    }
+}

@@ -116,6 +116,11 @@ impl FlowEngine {
         }
 
         let key = FlowKey::new(src, dst);
+        eprintln!(
+            "DBG flow on_tcp_packet flags={:02X} payload_len={}",
+            tcp.flags.bits(),
+            tcp.payload.len()
+        );
         let flow = match self.table.get_or_create(&key, &src, pkt.timestamp) {
             Ok(f) => f,
             Err(FlowError::TableFull { .. }) => {
@@ -159,6 +164,11 @@ impl FlowEngine {
         }
 
         // 数据段
+        eprintln!(
+            "DBG flow has_buffer={} payload_len={}",
+            self.buffers.contains_key(&flow_id),
+            tcp.payload.len()
+        );
         if !tcp.payload.is_empty() {
             let buffer_events = self.with_buffer(flow_id, direction, |buf| {
                 buf.on_segment(tcp.seq, tcp.payload.clone(), pkt.id, pkt.timestamp)

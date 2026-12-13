@@ -111,7 +111,8 @@ impl StreamAssembler {
 
     /// 从缓冲头部丢弃 `n` 字节（重同步跳过）。
     pub fn drop_front(&mut self, n: usize) {
-        let _ = self.pending.split_to(n.min(self.pending.len()));
-        self.next_offset += n.min(self.pending.len()) as u64;
+        let take = n.min(self.pending.len());
+        let _ = self.pending.split_to(take);
+        self.next_offset += take as u64;
     }
 }

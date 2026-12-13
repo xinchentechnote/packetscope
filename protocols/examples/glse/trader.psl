@@ -1,0 +1,78 @@
+// GLSE_TRADER —— 冰川交易所交易网关（虚构，形态参照真实 TCP 交易协议）。
+// 覆盖语法：length_prefix（includes_header=false：帧长 = 偏移+宽+值）、
+// big endian、多值 dispatch、default raw、zstring、兄弟字段计数 repeat、
+// 常量计数 repeat、具名 struct 引用、内联对象、when(version>=2 && ...)、
+// range、pad_right、crc16(over(0))、TypeRef（enum+struct）双路径。
+
+protocol GLSE_TRADER v1.4.2 {
+    transport tcp;
+    bind 30001, 30002;
+    endian big;
+
+    framing length_prefix {
+        field body_len at 0 : u32;   // 前缀：后续 body 长度（不含前缀自身）
+        includes_header false;       // 帧长 = 前缀偏移 + 前缀宽 + body_len
+        max_len 262144;
+    }
+
+    header {
+        u16 msg_type `消息类型`;
+        u32 seq `通道内序号`;
+        u8 version `协议版本（新增字段的兼容开关）`;
+        char[15] session_id `会话标识` : pad_right(' ');
+    }
+
+    dispatch msg_type {
+        1 => Logon;
+        2 => OrderBatch;
+        3, 4 => Session;             // 心跳与登出共用结构（覆盖多值映射）
+        0x100..0x1FF => SystemEvent; // 系统事件族（覆盖区间映射）
+        default => raw;
+    }
+
+    enum Side : char {
+        'B' => Buy;
+        'S' => Sell;
+    }
+
+    struct RiskCheck {
+        u16 risk_group `风控组`;
+        u8 threshold_bps `阈值（基点）` : range(1, 10000);
+    }
+
+    message Logon {
+        zstring token `令牌（NUL 结尾）` : max(64);
+        u32 heartbeat_ms `心跳间隔（毫秒）` : range(100, 60000);
+        i32 initial_seq `初始序号`;
+        string software `客户端版本` : len(u8);
+        repeat u32 reserved_field `保留双字（覆盖常量计数）` : count(2);
+    }
+
+    message Session {
+        u32 last_received `最后收到的通道序号`;
+        u16 reason `原因码（心跳=0）`;
+        string detail `说明` : len(u8), when(!reason == 0 && remaining >= 1);
+    }
+
+    message OrderBatch {
+        u8 order_count `订单数`;
+        repeat Order orders : count(order_count) {
+            char[8] symbol `代码` : pad_right(' ');
+            Side side `方向`;
+            i64 price `价格` : scale(2), range(1, 99999999);
+            u32 qty `数量` : range(1, 1000000);
+            // V2 起携带备注（覆盖 when 字段比较 && remaining 组合）
+            string remark `备注` : len(u8), when(version >= 2 && remaining >= 2);
+        }
+        RiskControl risk `风控信息` {
+            u16 risk_group `风控组`;
+            u8 threshold_bps `阈值（基点）`;
+        }
+        checksum u16 crc : crc16, over(0) `覆盖 [0, 本字段偏移)（含前缀与头）`;
+    }
+
+    message SystemEvent {
+        u8 event_code `事件码`;
+        char[6] operator `操作员` : pad_left('0');
+    }
+}

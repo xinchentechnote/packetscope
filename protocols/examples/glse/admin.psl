@@ -1,0 +1,50 @@
+// GLSE_ADMIN —— 冰川交易所管理通道（虚构）。
+// 覆盖语法：header_calc（LenExpr Field 引用 + Mul：body_len 按字计）、
+// bits(lsb_first)、u64 标量、hex 属性、f32/f64、crc32、skip、
+// when(|| 组合 + 点分 bits 字段引用 flags.compressed)、default raw。
+
+protocol GLSE_ADMIN v3.0.0 {
+    transport tcp;
+    bind 32001;
+    endian big;
+
+    framing header_calc {
+        header_len 12;              // cmd(1)+body_len(1)+flags(1)+reserved(1)+send_ns(8)
+        total = body_len * 4 + 12;  // body_len 以 4 字节字计（覆盖 Mul）
+        max_len 65536;
+    }
+
+    header {
+        u8 cmd `管理命令`;
+        u8 body_len `体长（按 4 字节字计）`;
+        bits u8 flags `控制位` : lsb_first {
+            bit[1] ack_required;
+            bit[1] compressed;
+            bit[2] priority;
+            bit[4] reserved;
+        }
+        u8 reserved `保留` : hex;
+        u64 send_ns `发送时刻（纳秒）`;
+    }
+
+    dispatch cmd {
+        1 => Stats;
+        2 => ConfigSet;
+        default => raw;
+    }
+
+    message Stats {
+        f32 cpu_load `CPU 负载率`;
+        f64 fill_ratio `成交率`;
+        u32 open_orders `挂单数`;
+        checksum u32 crc : crc32 `覆盖头与本帧全部字段`;
+    }
+
+    message ConfigSet {
+        skip 4 `保留字段`;
+        string key `配置键` : len(u8);
+        // 未压缩时或载荷充足时携带值（覆盖 || 组合 + 点分 bits 引用）
+        string value `配置值` : len(u8), when(flags.compressed == 0 && remaining >= 2);
+        checksum u16 crc : crc16 `覆盖头与全部字段`;
+    }
+}

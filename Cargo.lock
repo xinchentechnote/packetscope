@@ -2858,6 +2858,7 @@ dependencies = [
 name = "packet-integration"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "packet-capture",
  "packet-core",
  "packet-decode",

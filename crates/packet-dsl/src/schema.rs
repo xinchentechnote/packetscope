@@ -185,9 +185,9 @@ impl ScalarType {
     pub const fn width(self) -> u8 {
         match self {
             Self::U8 | Self::I8 | Self::Char => 1,
-            Self::U16 | Self::I16 | Self::F32 => 2,
-            Self::U32 | Self::I32 | Self::F64 => 4,
-            Self::U64 | Self::I64 => 8,
+            Self::U16 | Self::I16 => 2,
+            Self::F32 | Self::U32 | Self::I32 => 4,
+            Self::F64 | Self::U64 | Self::I64 => 8,
         }
     }
 }

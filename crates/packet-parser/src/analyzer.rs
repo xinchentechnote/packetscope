@@ -94,6 +94,62 @@ impl crate::analyzer::ProtocolAnalyzer for SchemaAnalyzer {
     }
 
     fn build_framer(&self) -> Result<Box<dyn MessageFramer>, FramingError> {
+        // HeaderCalc 特判：字段求值需要 header 静态布局（schema.root 提供），
+        // 通用工厂拿不到 schema —— 在此按静态宽度累积构造布局表。
+        if let packet_framing::FramingSpec::HeaderCalc {
+            header_len,
+            expr,
+            max_len,
+        } = &self.schema.framing
+        {
+            let mut offset = 0u32;
+            let mut fields = Vec::new();
+            for f in &self.schema.root.fields {
+                match &f.kind {
+                    packet_dsl::FieldKind::Scalar { ft, endian } => {
+                        fields.push((
+                            f.name.to_string(),
+                            offset,
+                            ft.width(),
+                            matches!(
+                                endian.unwrap_or(self.schema.default_endian),
+                                packet_model::Endian::Big
+                            ),
+                        ));
+                        offset += u32::from(ft.width());
+                    }
+                    packet_dsl::FieldKind::Bits { container, .. } => {
+                        fields.push((f.name.to_string(), offset, container.width(), true));
+                        offset += u32::from(container.width());
+                    }
+                    packet_dsl::FieldKind::TypeRef { type_name, endian } => {
+                        if let Some(e) = self.schema.enums.get(type_name) {
+                            fields.push((
+                                f.name.to_string(),
+                                offset,
+                                e.base.width(),
+                                matches!(
+                                    endian.unwrap_or(self.schema.default_endian),
+                                    packet_model::Endian::Big
+                                ),
+                            ));
+                            offset += u32::from(e.base.width());
+                        }
+                    }
+                    packet_dsl::FieldKind::FixStr { len, .. } => offset += *len,
+                    packet_dsl::FieldKind::Pad { len } | packet_dsl::FieldKind::Skip { len } => {
+                        offset += *len
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(Box::new(packet_framing::HeaderCalcFramer::new(
+                *header_len,
+                expr.clone(),
+                *max_len,
+                fields,
+            )));
+        }
         build_framer(&self.schema.framing)
     }
 
@@ -154,7 +210,13 @@ impl crate::analyzer::ProtocolAnalyzer for SchemaAnalyzer {
     fn parse_detail(&self, msg: &FramedMessage) -> Result<FieldTree, ParseFailure> {
         let enums = self.schema.enums.clone();
         // header（含 dispatch 字段；起点 = 前缀保留字节之后）
-        let (header_tree, end) = run(&self.header_program, &msg.bytes, self.prefix_len, &enums)?;
+        let (header_tree, end, scalars) = run(
+            &self.header_program,
+            &msg.bytes,
+            self.prefix_len,
+            &BTreeMap::new(),
+            &enums,
+        )?;
         // 变体（从 header 之后）
         let type_name = self
             .dispatch_summary(msg)
@@ -170,7 +232,7 @@ impl crate::analyzer::ProtocolAnalyzer for SchemaAnalyzer {
         });
         let mut fields = header_tree.fields;
         if let Some(vp) = variant_program {
-            let (vtree, _end) = run(vp, &msg.bytes, end, &enums)?;
+            let (vtree, _end, _scalars) = run(vp, &msg.bytes, end, &scalars, &enums)?;
             fields.extend(vtree.fields);
         } else if type_name == "Unknown" {
             // D5 内建 raw：payload 整体作为原始字段

@@ -1,0 +1,22 @@
+// GLSE_FIXBRIDGE —— 冰川交易所 FIX 桥（虚构，FIX SOH 定界最小单元）。
+// 覆盖语法：delimiter framing（keep=false）、char 标量、ascii 属性、
+// pad_left、无 header / 无 dispatch 的单形态协议（summary 单形态分支）。
+
+protocol GLSE_FIXBRIDGE v1.0.0 {
+    transport tcp;
+    bind 31001;
+    endian big;
+
+    framing delimiter {
+        pattern "\x01";       // FIX 风格 SOH 定界
+        keep false;
+        max_len 4096;
+    }
+
+    message Tag {
+        char tag_id `FIX 标识（单字符，如 'D'=新订单）`;
+        u8 seq_num_len `序号长度`;
+        char[4] seq_str `序号（左填零）` : pad_left('0');
+        string value `值` : len(u8), ascii;
+    }
+}

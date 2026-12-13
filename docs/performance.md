@@ -57,6 +57,7 @@
 | chat header（u16 标量） | 6 B | 279 ns | dispatch 路径（summary 用） |
 | chat header + 变体（VarStr） | 29 B | 808 ns | 完整字段树（含合成前缀字段） |
 
+> GLSE 全覆盖协议族加入后（2026-12-13）：header 279ns、header+变体 808ns。
 > 对照架构目标（§9.3 Schema 解析 ≥ 300 MB/s）：29B/808ns ≈ 36 MB/s —— 单条
 > 小消息的绝对延迟 ~0.8µs（GUI 惰性解析 + CLI 全量解析均无感知）；
 > 吞吐未达标的主因是指令解释 + 每字段分配。**判断**：字段树构建的分配

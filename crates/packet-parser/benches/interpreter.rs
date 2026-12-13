@@ -4,6 +4,7 @@
 //!
 //! 数字发布到 docs/performance.md（附环境与复现命令）。
 
+use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::sync::Arc;
 
@@ -37,13 +38,33 @@ fn bench_interpreter(c: &mut Criterion) {
     group.throughput(Throughput::Bytes(frame_len as u64));
 
     group.bench_function("chat_header", |b| {
-        b.iter(|| packet_parser::run(black_box(&header), black_box(&frame), 0, &enums))
+        b.iter(|| {
+            packet_parser::run(
+                black_box(&header),
+                black_box(&frame),
+                0,
+                &BTreeMap::new(),
+                &enums,
+            )
+        })
     });
 
     group.bench_function("chat_header_plus_variant", |b| {
         b.iter(|| {
-            let (_, end) = packet_parser::run(black_box(&header), black_box(&frame), 0, &enums)?;
-            packet_parser::run(black_box(&variant), black_box(&frame), end, &enums)
+            let (_tree, end, scalars) = packet_parser::run(
+                black_box(&header),
+                black_box(&frame),
+                0,
+                &BTreeMap::new(),
+                &enums,
+            )?;
+            packet_parser::run(
+                black_box(&variant),
+                black_box(&frame),
+                end,
+                &scalars,
+                &enums,
+            )
         })
     });
 

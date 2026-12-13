@@ -78,7 +78,8 @@
 | 项 | 内容 |
 | --- | --- |
 | 交付物 | PSL lexer + LL(1) 递归下降 parser + 校验器（§8 七组规则，示例协议全文验收）；六种 Framer（`StreamAssembler` 装配基座 + max_len 卫兵 + 畸形前缀逐字节重同步）；FieldProgram 编译（IR → 扁平指令序列）+ 解释器（offset 注记字段树 / 合成前缀字段 D3 / when 条件 / bits / checksum / TypeRef）；dispatch summary（编译期静态偏移）；`analyze --protocol` / `validate` / `protocols`；fuzz targets ×4；interpreter bench |
-| 验收 | 端到端集成测试：CHAT 协议 × 跨 segment 拆分消息 → 字段树 offset/len/值全断言（`offset+len ⊆ frame`）；错误 DSL / 残缺数据不 panic（fuzz + proptest）；interpreter 808ns/消息；**实测 analyze --protocol 输出完整字段树（含跨段消息）** |
+| 验收 | 端到端集成测试：CHAT 协议 × 跨 segment 拆分消息 → 字段树 offset/len/值全断言（`offset+len ⊆ frame`）；错误 DSL / 残缺数据不 panic（fuzz + proptest）；interpreter 808ns/消息；**实测 analyze --protocol 输出完整字段树（含跨段消息）**
+| **GLSE 全覆盖协议族**（2026-12-13）—— 虚构交易所五协议（md=UDP per_datagram / trader=length_prefix includes_header=false / fixbridge=delimiter / admin=header_calc+字计 / hb=fixed），**psl-spec V1.0 全语法矩阵逐项覆盖**（6 framing、11 标量、bits 双向位序、4 算法 checksum、repeat 三种计数、内联提升、when 双向与点分引用、区间/多值 dispatch、default raw）；合成 pcap → 字段树 offset/len/值全断言 + checksum 独立实现交叉验证；**过程中修复 7 个真 bug**（msb/lsb 位游标语义、repeat children 收集、when Jump 双加、header→变体 scalars 传递、assembler drop_front 偏移、header_calc 双加 header_len、F32/F64 宽度定义） |
 | 涉及 crate | packet-dsl / packet-framing / packet-parser / packet-filter / packet-cli |
 
 ### P5 实时抓包（CLI）✅（2026-12-13）
