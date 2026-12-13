@@ -25,6 +25,12 @@ path = "../crates/packet-decode"
 path = "../crates/packet-capture"
 default-features = false
 
+[dependencies.packet-dsl]
+path = "../crates/packet-dsl"
+
+[dependencies.packet-parser]
+path = "../crates/packet-parser"
+
 
 [[bin]]
 name = "decode"
@@ -36,6 +42,20 @@ bench = false
 [[bin]]
 name = "offline_reader"
 path = "fuzz_targets/offline_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dsl_parse"
+path = "fuzz_targets/dsl_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "field_program"
+path = "fuzz_targets/field_program.rs"
 test = false
 doc = false
 bench = false

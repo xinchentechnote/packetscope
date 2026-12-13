@@ -26,12 +26,17 @@
 - ✅ **P1 项目骨架** —— commit `1b1f0bd` + `197f9bf` + `a48a9d9`（V1.1 路线）+
   `6c39a0c`（PSL 规格）；CI 三平台绿
 - ✅ **P2 离线分析**（commit `4ecd7b6`）—— 离线读取/解码/CLI/基线 21.6M pps
-- ✅ **P3 TCP 流**（commit 本次）—— TcpStreamBuffer 全量状态机（15 分支测试 +
-  proptest 3 性质 512 cases）；FlowEngine（复用/RST/空闲驱逐/EOF 清算，6 测试）；
-  pipeline 接入 + Session 流数据；`stream` 命令实测可用（raw/ascii/annotated/json）；
-  端到端 8 场景（拆分/乱序/重传/洞/多流/双向/回绕/FIN）；
-  限制清单 L1-L10（docs/tcp-reassembly.md）；重组基线 1.39 GB/s（顺序）
-- ⬜ P4 起待启动
+- ✅ **P3 TCP 流** —— 重组器全量 + FlowEngine + `stream` 命令（限制清单 L1-L10）
+- ✅ **P4 DSL 解析**（commit 本次）—— PSL 全链路（lexer/parser/validate，
+  chat.psl + sse_order.psl 全文验收）；六种 Framer（length_prefix 含 LE/BE
+  与畸形重同步）；FieldProgram 编译/解释器（合成字段 D3 / when / bits /
+  checksum / enum / repeat / 内联提升 TypeRef）；dispatch summary；
+  pipeline 全链接入（流数据 → framing → dispatch → 惰性字段树）；
+  CLI `validate` / `protocols` / `analyze --protocol` 实测可用；
+  **端到端闭环：跨 segment 拆分的消息经重组+framing+DSL 解析完整还原**；
+  fuzz targets ×4（dsl_parse / field_program / decode / offline_reader）；
+  interpreter 基线 808ns/消息（29B）
+- ⬜ P5 起待启动
 
 ## 阶段详情
 
@@ -55,7 +60,7 @@
 | 验收 | 状态机 15 分支测试绿；proptest ①②③ 512×3 cases 绿；生命周期 6 场景绿；端到端 8 场景绿；重组 bench 基线（顺序 1.39 GB/s 达标、乱序 0.49 GB/s 如实记录为 Backlog 观察项）；`stream` 冒烟实测（含 SYN 复用场景的真实输出验证） |
 | 涉及 crate | packet-reassembly / packet-flow / packet-core / packet-cli |
 
-### P4 DSL Framing 与解析（CLI）⬜
+### P4 DSL Framing 与解析（CLI）✅（2026-12-13）
 
 **目标**：PSL Schema 驱动的两阶段解析全链路。
 
@@ -66,8 +71,8 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 交付物 | PSL lexer/递归下降 parser/校验器（按 psl-spec.md 实现，`packet-dsl`）；六种 Framer 实现（`packet-framing`）；FieldProgram 解释器 + dispatch（`packet-parser`）；`validate` / `protocols` 命令；示例协议（chat / sse_order 已就绪，`validate` 的第一批用例）；dsl/framer fuzz |
-| 验收 | 示例 pcap → 字段树与偏移断言（数据层：`offset+len ⊆ frame`）；interpreter bench；错误 DSL / 残缺数据不 panic |
+| 交付物 | PSL lexer + LL(1) 递归下降 parser + 校验器（§8 七组规则，示例协议全文验收）；六种 Framer（`StreamAssembler` 装配基座 + max_len 卫兵 + 畸形前缀逐字节重同步）；FieldProgram 编译（IR → 扁平指令序列）+ 解释器（offset 注记字段树 / 合成前缀字段 D3 / when 条件 / bits / checksum / TypeRef）；dispatch summary（编译期静态偏移）；`analyze --protocol` / `validate` / `protocols`；fuzz targets ×4；interpreter bench |
+| 验收 | 端到端集成测试：CHAT 协议 × 跨 segment 拆分消息 → 字段树 offset/len/值全断言（`offset+len ⊆ frame`）；错误 DSL / 残缺数据不 panic（fuzz + proptest）；interpreter 808ns/消息；**实测 analyze --protocol 输出完整字段树（含跨段消息）** |
 | 涉及 crate | packet-dsl / packet-framing / packet-parser / packet-filter / packet-cli |
 
 ### P5 实时抓包（CLI）⬜

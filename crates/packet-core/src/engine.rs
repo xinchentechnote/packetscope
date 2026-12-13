@@ -1,5 +1,6 @@
 //! 分析引擎：pipeline 编排（Phase 2 起接入完整链路）。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use packet_decode::TransportLayer;
@@ -9,8 +10,9 @@ use crate::error::CoreError;
 use crate::session::{Session, StreamChunk};
 use packet_capture::CaptureSource;
 use packet_flow::{FlowEngine, FlowEvent};
-use packet_model::IpEndpoint;
-use packet_parser::ProtocolRegistry;
+use packet_model::{IpEndpoint, MessageId};
+use packet_parser::{ProtocolAnalyzer, ProtocolRegistry};
+use smol_str::SmolStr;
 
 /// 分析引擎。
 ///
@@ -21,6 +23,12 @@ pub struct AnalysisEngine {
     registry: ProtocolRegistry,
     session: Session,
     flow_engine: FlowEngine,
+    /// 当前生效的协议（`--protocol` 或端口自动绑定）。
+    analyzer: Option<Arc<dyn ProtocolAnalyzer>>,
+    /// 每 (flow, 方向) 一个 Framer（协议切换时重建）。
+    framers: BTreeMap<(u64, u8), Box<dyn packet_framing::MessageFramer>>,
+    /// 消息 ID 分配器（Session.messages 与之一一对应）。
+    next_message_id: u64,
 }
 
 impl AnalysisEngine {
@@ -35,7 +43,35 @@ impl AnalysisEngine {
             registry,
             session: Session::new(),
             flow_engine: FlowEngine::default(),
+            analyzer: None,
+            framers: BTreeMap::new(),
+            next_message_id: 1,
         }
+    }
+
+    /// 设置生效协议（`--protocol`）：加载 PSL → 校验 → 编译。
+    /// 协议切换会清空 Framer 缓存（新消息用新边界规则）。
+    pub fn set_protocol(&mut self, analyzer: Arc<dyn ProtocolAnalyzer>) {
+        self.framers.clear();
+        self.analyzer = Some(analyzer);
+    }
+
+    /// 是否已设置生效协议。
+    pub fn has_protocol(&self) -> bool {
+        self.analyzer.is_some()
+    }
+
+    /// 加载并注册 PSL Schema（validate 通过才注册）。
+    pub fn load_protocol(&mut self, source: &str, origin: &str) -> Result<String, CoreError> {
+        let schema = packet_dsl::parse(source)?;
+        packet_dsl::validate(&schema)?;
+        let name = schema.name.to_string();
+        let analyzer = Arc::new(packet_parser::SchemaAnalyzer::new(Arc::new(schema)));
+        self.registry
+            .register(analyzer.clone(), origin)
+            .map_err(|e| CoreError::Config(e.to_string()))?;
+        self.set_protocol(analyzer);
+        Ok(name)
     }
 
     /// 当前配置。
@@ -66,6 +102,76 @@ impl AnalysisEngine {
     /// 数据会话（可变；测试与导入用）。
     pub fn session_mut(&mut self) -> &mut Session {
         &mut self.session
+    }
+
+    /// FramedMessage → DecodedMessage（dispatch 摘要 + 惰性详情）。
+    fn push_decoded_message(
+        &mut self,
+        analyzer: &dyn ProtocolAnalyzer,
+        flow_id: packet_model::FlowId,
+        direction: packet_model::Direction,
+        msg: packet_framing::FramedMessage,
+    ) {
+        let summary = analyzer.dispatch_summary(&msg);
+        let id = MessageId(self.next_message_id);
+        self.next_message_id += 1;
+        let (type_name, message_type) = (summary.type_name.clone(), summary.message_type);
+        let status = summary.status;
+        self.session
+            .push_message(Arc::new(packet_model::DecodedMessage {
+                id,
+                flow_id: Some(flow_id),
+                direction: Some(direction),
+                timestamp: self
+                    .session
+                    .packet(msg.packets.last)
+                    .map(|p| p.timestamp)
+                    .unwrap_or(packet_model::Timestamp::UNIX_EPOCH),
+                protocol: SmolStr::from(analyzer.name()),
+                protocol_version: Some(SmolStr::from(analyzer.version().to_string().as_str())),
+                message_type,
+                type_name,
+                status,
+                frame_len: msg.bytes.len() as u32,
+                stream_offset: msg.stream_offset,
+                source_packets: msg.packets,
+                bytes: msg.bytes,
+                summary: summary.info,
+                detail: packet_model::MessageDetail::NotParsed,
+            }));
+    }
+
+    /// 按需解析消息详情（`decode` / GUI 选中时调用），结果缓存回 Session。
+    pub fn parse_message_detail(&mut self, id: packet_model::MessageId) -> Result<(), CoreError> {
+        let Some(analyzer) = self.analyzer.clone() else {
+            return Err(CoreError::NotImplemented {
+                phase: "设置 --protocol 后才有消息解析",
+            });
+        };
+        let msg = self
+            .session
+            .message(id)
+            .cloned()
+            .ok_or_else(|| CoreError::Config(format!("消息 {id} 不存在")))?;
+        let framed = packet_framing::FramedMessage {
+            bytes: msg.bytes.clone(),
+            stream_offset: msg.stream_offset,
+            packets: msg.source_packets,
+        };
+        let detail = match analyzer.parse_detail(&framed) {
+            Ok(tree) => packet_model::MessageDetail::Parsed(tree),
+            Err(f) => packet_model::MessageDetail::Failed(f),
+        };
+        let status = match &detail {
+            packet_model::MessageDetail::Parsed(_) => packet_model::ParseStatus::Ok,
+            packet_model::MessageDetail::Failed(_) => packet_model::ParseStatus::Failed,
+            packet_model::MessageDetail::NotParsed => packet_model::ParseStatus::Pending,
+        };
+        let mut new_msg = (*msg).clone();
+        new_msg.detail = detail;
+        new_msg.status = status;
+        self.session.replace_message(Arc::new(new_msg));
+        Ok(())
     }
 
     /// 重置会话（重新分析 / 关闭文件）。
@@ -115,18 +221,41 @@ impl AnalysisEngine {
                     last_pkt,
                     ..
                 } => {
-                    self.session.push_stream_chunk(
-                        flow_id,
-                        direction,
-                        StreamChunk {
+                    let chunk = StreamChunk {
+                        stream_offset,
+                        bytes: bytes.clone(),
+                        packets: packet_model::PacketSpan {
+                            first: first_pkt,
+                            last: last_pkt,
+                        },
+                    };
+                    self.session.push_stream_chunk(flow_id, direction, chunk);
+                    // P4：流数据 → Framer → 消息（若已设协议）
+                    if let Some(analyzer) = self.analyzer.clone() {
+                        let key = (flow_id.0, direction.as_index() as u8);
+                        let framer = match self.framers.entry(key) {
+                            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::btree_map::Entry::Vacant(e) => {
+                                match analyzer.build_framer() {
+                                    Ok(f) => e.insert(f),
+                                    Err(_) => continue,
+                                }
+                            }
+                        };
+                        let mut messages = Vec::new();
+                        framer.on_data(
+                            &bytes,
                             stream_offset,
-                            bytes,
-                            packets: packet_model::PacketSpan {
+                            packet_model::PacketSpan {
                                 first: first_pkt,
                                 last: last_pkt,
                             },
-                        },
-                    );
+                            &mut messages,
+                        );
+                        for m in messages {
+                            self.push_decoded_message(analyzer.as_ref(), flow_id, direction, m);
+                        }
+                    }
                 }
                 FlowEvent::Closed { flow } => {
                     let flow = *flow;
@@ -244,6 +373,75 @@ mod tests {
         assert_eq!(&joined, b"GET /");
         // UDP 不产生流
         assert!(session.finished_flows().count() == 1);
+    }
+
+    #[test]
+    fn protocol_pipeline_produces_messages() {
+        use packet_capture::MockSource;
+        use packet_fixtures::tcp_over_ipv4_over_ethernet;
+
+        const CHAT: &str = include_str!("../../../protocols/examples/chat.psl");
+        let client = "10.0.0.1".parse().unwrap();
+        let server = "10.0.0.2".parse().unwrap();
+
+        // CHAT 帧：u32 总长(LE) + u16 msg_type + u32 json_len + json
+        let body = b"{\"x\":1}";
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&((4 + 2 + 4 + body.len()) as u32).to_le_bytes());
+        msg.extend_from_slice(&1u16.to_le_bytes());
+        msg.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        msg.extend_from_slice(body);
+
+        let syn = tcp_over_ipv4_over_ethernet(client, server, 9001, 8080, 1000, 0, 0x02, b"");
+        let data = tcp_over_ipv4_over_ethernet(client, server, 9001, 8080, 1001, 0, 0x18, &msg);
+
+        let mut src = MockSource::new(LinkType::Ethernet);
+        for (i, f) in [syn, data].into_iter().enumerate() {
+            src.push(CapturedPacket {
+                id: PacketId(i as u64 + 1),
+                timestamp: Timestamp::from_unix_micros(i as u64),
+                interface_id: 0,
+                link_type: LinkType::Ethernet,
+                captured_len: f.len() as u32,
+                original_len: f.len() as u32,
+                data: Bytes::from(f),
+            });
+        }
+
+        let mut engine = AnalysisEngine::new_default();
+        let name = engine.load_protocol(CHAT, "test").unwrap();
+        assert_eq!(name, "CHAT");
+        engine.run_offline(Box::new(src)).unwrap();
+
+        assert_eq!(
+            engine.session().message_count(),
+            1,
+            "framer 应产出 1 条消息"
+        );
+        {
+            let m = engine
+                .session()
+                .message(packet_model::MessageId(1))
+                .expect("msg");
+            assert_eq!(m.type_name.as_deref(), Some("SimpleMessage"));
+            assert_eq!(m.protocol.as_str(), "CHAT");
+            assert_eq!(m.frame_len, msg.len() as u32);
+        }
+        // 惰性详情解析
+        engine
+            .parse_message_detail(packet_model::MessageId(1))
+            .unwrap();
+        let session = engine.session();
+        let m = session.message(packet_model::MessageId(1)).expect("msg");
+        assert_eq!(m.status, packet_model::ParseStatus::Ok);
+        if let packet_model::MessageDetail::Parsed(tree) = &m.detail {
+            assert!(
+                tree.fields.iter().any(|f| f.name == "json_body"),
+                "字段树含 json_body"
+            );
+        } else {
+            panic!("expected parsed detail");
+        }
     }
 
     #[test]

@@ -2731,7 +2731,9 @@ dependencies = [
  "clap",
  "packet-capture",
  "packet-core",
+ "packet-dsl",
  "packet-model",
+ "serde_json",
 ]
 
 [[package]]
@@ -2751,6 +2753,7 @@ dependencies = [
  "rustc-hash 2.1.4",
  "serde",
  "serde_json",
+ "smol_str 0.3.7",
  "thiserror 2.0.21",
  "toml",
  "tracing-subscriber",
@@ -2813,6 +2816,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "packet-model",
+ "proptest",
  "smol_str 0.3.7",
  "thiserror 2.0.21",
 ]
@@ -2849,6 +2853,7 @@ name = "packet-parser"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "criterion",
  "packet-dsl",
  "packet-framing",
  "packet-model",

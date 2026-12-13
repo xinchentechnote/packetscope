@@ -10,12 +10,18 @@
 //!
 //! 内建六种框定方式（[`FramingSpec`]）：定长 / 长度前缀 / 分隔符 /
 //! 头部表达式计算 / 自定义实现（插件位）/ 每数据报一消息（UDP）。
-//!
-//! 状态：Phase 1 提供 `FramingSpec` / trait / 消息与错误类型；
-//! 六种 Framer 的实现在 Phase 4 交付（届时配 property / fuzz 测试）。
+//! P4 全量实现（`framers` 模块 + [`StreamAssembler`] 装配基座），
+//! 卫兵与重同步语义见 docs/psl-spec.md §4。
 
+pub mod assembler;
 pub mod framer;
+pub mod framers;
 pub mod spec;
 
+pub use assembler::StreamAssembler;
 pub use framer::{FramedMessage, GapSpan, MessageFramer, ResyncAction};
+pub use framers::{
+    DelimiterFramer, FixedFramer, HeaderCalcFramer, LengthPrefixFramer, PerDatagramFramer,
+    build_framer,
+};
 pub use spec::{DEFAULT_MAX_FRAME_LEN, FramingError, FramingSpec, LenExpr, LenWidth};

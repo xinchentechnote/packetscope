@@ -20,8 +20,8 @@ pub mod validate;
 pub use lexer::RESERVED;
 pub use parser::parse;
 pub use schema::{
-    BitFieldDef, ChecksumAlgo, CondExpr, CondOp, ConstraintExpr, DispatchDef, DispatchEntry,
-    DslError, EnumDef, EnumVariant, FieldDef, FieldKind, IntExpr, LenPrefixWidth, LenSource,
-    PadSpec, ProtocolSchema, ScalarType, SchemaVersion, StructDef, Transport,
+    BitFieldDef, ChecksumAlgo, CondExpr, CondOp, ConstraintExpr, Coverage, DispatchDef,
+    DispatchEntry, DslError, EnumDef, EnumVariant, FieldDef, FieldKind, IntExpr, LenPrefixWidth,
+    LenSource, PadSpec, ProtocolSchema, ScalarType, SchemaVersion, StructDef, Transport,
 };
 pub use validate::validate;

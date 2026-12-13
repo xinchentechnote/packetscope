@@ -28,10 +28,8 @@ pub fn run(cli: Cli) -> Result<u8> {
             bail!("`capture` 将在 Phase 5 提供：实时抓包 / BPF 过滤 / 落盘 / 统计 / 暂停恢复")
         }
         Command::Stream(args) => stream(args),
-        Command::Validate(_) => {
-            bail!("`validate` 将在 Phase 4 提供：PSL Schema 词法/语法/语义校验")
-        }
-        Command::Protocols(_) => bail!("`protocols` 将在 Phase 4 提供：已注册协议与 Schema 清单"),
+        Command::Validate(args) => validate_schema(&args.schema),
+        Command::Protocols(args) => protocols(args),
         Command::Replay(_) => bail!("`replay` 将在 Phase 6 提供：按捕获时序回放与速度控制"),
     }
 }
@@ -153,52 +151,337 @@ fn list_interfaces() -> Result<()> {
     Ok(())
 }
 
+fn validate_schema(path: &std::path::Path) -> Result<u8> {
+    let src = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("读取 {}: {e}", path.display()))?;
+    match packet_dsl::parse(&src) {
+        Ok(schema) => {
+            println!(
+                "{} {} ({} framing, {} messages, {} structs, {} enums)",
+                schema.name,
+                schema.version,
+                schema.transport,
+                schema.variants.len(),
+                schema.structs.len(),
+                schema.enums.len()
+            );
+            packet_dsl::validate(&schema)?;
+            println!("校验通过 ✓");
+            Ok(0)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            Ok(EXIT_PARSE_FAILURES)
+        }
+    }
+}
+
+fn protocols(args: crate::args::ProtocolsArgs) -> Result<u8> {
+    // 搜索路径：--paths 参数 + 默认 ./protocols
+    let mut paths = args.paths.clone();
+    if paths.is_empty() {
+        paths.push(std::path::PathBuf::from("./protocols"));
+    }
+    let mut found = 0usize;
+    for dir in &paths {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e == "psl") {
+                let src = match std::fs::read_to_string(&p) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+                match packet_dsl::parse(&src) {
+                    Ok(schema) => {
+                        let valid = packet_dsl::validate(&schema).is_ok();
+                        println!(
+                            "{:<16} {:<8} {} {}",
+                            schema.name,
+                            schema.version,
+                            if valid { "✓" } else { "✗ invalid" },
+                            p.display()
+                        );
+                        found += 1;
+                    }
+                    Err(e) => println!("{:<16} {:<8} 解析失败: {e} {}", "-", "-", p.display()),
+                }
+            }
+        }
+    }
+    println!();
+    println!("共 {found} 个协议");
+    Ok(0)
+}
+
 fn analyze(args: crate::args::AnalyzeArgs) -> Result<u8> {
     use packet_core::export::{format_summary, packet_json_value, packet_row};
 
     if !args.display_filter.is_none() {
-        bail!("--display-filter 的完整语法将在 Phase 4 提供（当前唯一可用值为省略该参数）");
+        bail!("--display-filter 的完整语法将在 Phase 6 提供（当前唯一可用值为省略该参数）");
     }
     if args.stream_id.is_some() {
-        bail!("--stream-id 将在 Phase 3 提供（TCP 流分析）");
-    }
-    if args.protocol.is_some() {
-        bail!("--protocol 将在 Phase 4 提供（DSL 协议解析）");
+        bail!("--stream-id 将在后续阶段提供（TCP 流分析已由 stream 命令覆盖）");
     }
 
     let mut engine = packet_core::AnalysisEngine::new_default();
+    // --protocol：加载 PSL Schema（相对 CWD / protocols/ 下按名查找）
+    if let Some(protocol) = &args.protocol {
+        let path = locate_schema(protocol)?;
+        let src = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow::anyhow!("读取 {}: {e}", path.display()))?;
+        let name = engine.load_protocol(&src, &path.display().to_string())?;
+        eprintln!("协议 {name} 已加载（{}）", path.display());
+    }
     let source = packet_capture::open_offline(&args.input)?;
     engine.run_offline(source)?;
-    let session = engine.session();
-
-    match args.format {
-        crate::args::ListFormat::Text => {
-            let rows: Vec<_> = (0..session.packet_count())
-                .map(|i| {
-                    let pkt = &session.packets()[i];
-                    packet_row(i as u64 + 1, pkt, &session.decoded_all()[i])
-                })
-                .collect();
-            print!("{}", crate::format::format_packet_table(&rows));
-            print!("{}", format_summary(session));
+    // 有协议 → 消息表；无协议 → 报文表
+    if engine.has_protocol() {
+        // 按需解析详情（消息数有限时全量解析；大文件场景 GUI 惰性）
+        let count = engine.session().message_count();
+        for i in 0..count {
+            let _ = engine.parse_message_detail(packet_model::MessageId(i as u64 + 1));
         }
-        crate::args::ListFormat::Json => {
-            for (i, pkt) in session.packets().iter().enumerate() {
-                let line = packet_json_value(i as u64 + 1, pkt, &session.decoded_all()[i]);
-                println!("{line}");
+        let session = engine.session();
+        match args.format {
+            crate::args::ListFormat::Text => {
+                println!(
+                    "{:<4} {:<28} {:<6} {:<14} {:<8} INFO",
+                    "NO", "TIME", "PROTO", "TYPE", "LEN"
+                );
+                for m in session.messages() {
+                    println!(
+                        "{:<4} {:<28} {:<6} {:<14} {:<8} {}",
+                        m.id.0,
+                        m.timestamp.to_string(),
+                        m.protocol,
+                        m.type_name.as_deref().unwrap_or("-"),
+                        m.frame_len,
+                        m.summary
+                    );
+                    // 字段树（P4 全量解析后直接展示）
+                    if let packet_model::MessageDetail::Parsed(tree) = &m.detail {
+                        print_field_tree(tree, 1);
+                    }
+                }
+                print!("{}", format_summary(session));
+            }
+            crate::args::ListFormat::Json => {
+                for m in session.messages() {
+                    let mut obj = serde_json::json!({
+                        "no": m.id.0,
+                        "flow_id": m.flow_id.map(|f| f.0),
+                        "timestamp": m.timestamp.to_string(),
+                        "protocol": m.protocol.as_str(),
+                        "message_type": m.message_type,
+                        "type_name": m.type_name.as_deref(),
+                        "status": m.status.to_string(),
+                        "frame_len": m.frame_len,
+                        "stream_offset": m.stream_offset,
+                    });
+                    if let packet_model::MessageDetail::Parsed(tree) = &m.detail {
+                        obj["fields"] = fields_to_json(&tree.fields);
+                    }
+                    println!("{obj}");
+                }
+            }
+            crate::args::ListFormat::Csv => {
+                bail!("CSV 导出将在 Phase 6 提供（当前支持 --format text / json）");
             }
         }
-        crate::args::ListFormat::Csv => {
-            bail!("CSV 导出将在 Phase 6 提供（当前支持 --format text / json）");
+    } else {
+        let session = engine.session();
+        match args.format {
+            crate::args::ListFormat::Text => {
+                let rows: Vec<_> = (0..session.packet_count())
+                    .map(|i| {
+                        let pkt = &session.packets()[i];
+                        packet_row(i as u64 + 1, pkt, &session.decoded_all()[i])
+                    })
+                    .collect();
+                print!("{}", crate::format::format_packet_table(&rows));
+                print!("{}", format_summary(session));
+            }
+            crate::args::ListFormat::Json => {
+                for (i, pkt) in session.packets().iter().enumerate() {
+                    let line = packet_json_value(i as u64 + 1, pkt, &session.decoded_all()[i]);
+                    println!("{line}");
+                }
+            }
+            crate::args::ListFormat::Csv => {
+                bail!("CSV 导出将在 Phase 6 提供（当前支持 --format text / json）");
+            }
         }
     }
 
-    let (truncated, cksum, _) = session.issue_stats();
+    let (truncated, cksum, _) = engine.session().issue_stats();
     Ok(if truncated + cksum > 0 {
         EXIT_PARSE_FAILURES
     } else {
         0
     })
+}
+
+/// 按 CLI 值定位 Schema 文件：先直接路径，再 protocols/ 与 ./ 下按名查找。
+fn locate_schema(protocol: &str) -> anyhow::Result<std::path::PathBuf> {
+    let direct = std::path::PathBuf::from(protocol);
+    if direct.exists() {
+        return Ok(direct);
+    }
+    for dir in ["./protocols", "./protocols/examples", "./"] {
+        let candidate = std::path::PathBuf::from(dir).join(format!("{protocol}.psl"));
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+        // 大写名文件（SSE_ORDER.psl）
+        let candidate = std::path::PathBuf::from(dir).join(format!("{protocol}.psl"));
+        let _ = candidate;
+    }
+    // 目录递归按名查找（protocol NAME 与文件名不必一致）
+    for dir in ["./protocols", "./"] {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|e| e == "psl")
+                    && let Ok(src) = std::fs::read_to_string(&p)
+                    && let Ok(schema) = packet_dsl::parse(&src)
+                    && schema.name.eq_ignore_ascii_case(protocol)
+                {
+                    return Ok(p);
+                }
+            }
+        }
+    }
+    Err(anyhow::anyhow!(
+        "Schema '{protocol}' 未找到（按名查找 ./protocols/ 下 .psl，或直接给文件路径）"
+    ))
+}
+
+/// 字段树 → JSON（analyze --format json）。
+fn fields_to_json(fields: &[packet_model::DecodedField]) -> serde_json::Value {
+    serde_json::Value::Array(
+        fields
+            .iter()
+            .map(|f| {
+                let mut obj = serde_json::json!({
+                    "name": f.name.as_str(),
+                    "offset": f.offset,
+                    "length": f.length,
+                    "status": match &f.status {
+                        packet_model::FieldStatus::Ok => "ok",
+                        packet_model::FieldStatus::Truncated => "truncated",
+                        packet_model::FieldStatus::Invalid(m) => {
+                            return serde_json::json!({
+                                "name": f.name.as_str(),
+                                "offset": f.offset,
+                                "length": f.length,
+                                "status": "invalid",
+                                "message": m.as_str(),
+                            });
+                        }
+                        packet_model::FieldStatus::ChecksumMismatch => "checksum-mismatch",
+                    },
+                });
+                obj["value"] = match &f.value {
+                    packet_model::FieldValue::U8(v) => serde_json::json!(v),
+                    packet_model::FieldValue::U16(v) => serde_json::json!(v),
+                    packet_model::FieldValue::U32(v) => serde_json::json!(v),
+                    packet_model::FieldValue::U64(v) => serde_json::json!(v),
+                    packet_model::FieldValue::I8(v) => serde_json::json!(v),
+                    packet_model::FieldValue::I16(v) => serde_json::json!(v),
+                    packet_model::FieldValue::I32(v) => serde_json::json!(v),
+                    packet_model::FieldValue::I64(v) => serde_json::json!(v),
+                    packet_model::FieldValue::F32(v) => serde_json::json!(v),
+                    packet_model::FieldValue::F64(v) => serde_json::json!(v),
+                    packet_model::FieldValue::Str(s) => serde_json::json!(s),
+                    packet_model::FieldValue::Bool(b) => serde_json::json!(b),
+                    packet_model::FieldValue::Enum {
+                        type_name, variant, ..
+                    } => {
+                        serde_json::json!(format!("{type_name}::{}", variant.as_str()))
+                    }
+                    packet_model::FieldValue::Raw(_) | packet_model::FieldValue::Null => {
+                        serde_json::json!(null)
+                    }
+                };
+                if !f.children.is_empty() {
+                    obj["children"] = fields_to_json(&f.children);
+                }
+                obj
+            })
+            .collect(),
+    )
+}
+
+/// 缩进打印字段树（analyze --format text 的消息详情）。
+fn print_field_tree(tree: &packet_model::FieldTree, depth: usize) {
+    let indent = "  ".repeat(depth);
+    for f in &tree.fields {
+        let value = match &f.value {
+            packet_model::FieldValue::U8(v) => format!("{v}"),
+            packet_model::FieldValue::U16(v) => format!("{v} (0x{v:04X})"),
+            packet_model::FieldValue::U32(v) => format!("{v} (0x{v:08X})"),
+            packet_model::FieldValue::U64(v) => format!("{v} (0x{v:016X})"),
+            packet_model::FieldValue::I8(v) => format!("{v}"),
+            packet_model::FieldValue::I16(v) => format!("{v}"),
+            packet_model::FieldValue::I32(v) => format!("{v}"),
+            packet_model::FieldValue::I64(v) => format!("{v}"),
+            packet_model::FieldValue::F32(v) => format!("{v}"),
+            packet_model::FieldValue::F64(v) => format!("{v}"),
+            packet_model::FieldValue::Str(s) => format!("\"{s}\""),
+            packet_model::FieldValue::Enum {
+                type_name,
+                variant,
+                raw,
+            } => {
+                format!("{type_name}::{variant} (raw={raw:?})")
+            }
+            packet_model::FieldValue::Bool(b) => format!("{b}"),
+            packet_model::FieldValue::Raw(r) => format!("<{} bytes raw>", r.len()),
+            packet_model::FieldValue::Null => "-".into(),
+        };
+        let status = match &f.status {
+            packet_model::FieldStatus::Ok => String::new(),
+            packet_model::FieldStatus::Truncated => " [truncated]".into(),
+            packet_model::FieldStatus::Invalid(m) => format!(" [invalid: {}]", m.as_str()),
+            packet_model::FieldStatus::ChecksumMismatch => " [checksum-mismatch]".into(),
+        };
+        println!(
+            "{indent}{name}: {value} @{offset}+{length}{status}",
+            name = f.name,
+            offset = f.offset,
+            length = f.length
+        );
+        if !f.children.is_empty() {
+            // 递归打印子树
+            print_children(&f.children, depth + 1);
+        }
+    }
+}
+
+fn print_children(fields: &[packet_model::DecodedField], depth: usize) {
+    let indent = "  ".repeat(depth);
+    for f in fields {
+        let value = match &f.value {
+            packet_model::FieldValue::U64(v) => format!("{v}"),
+            packet_model::FieldValue::U16(v) => format!("{v}"),
+            packet_model::FieldValue::U8(v) => format!("{v}"),
+            packet_model::FieldValue::Str(s) => format!("\"{s}\""),
+            packet_model::FieldValue::Enum { variant, .. } => variant.to_string(),
+            other => format!("{other:?}"),
+        };
+        println!(
+            "{indent}{name}: {value} @{offset}+{length}",
+            name = f.name,
+            offset = f.offset,
+            length = f.length
+        );
+        if !f.children.is_empty() {
+            print_children(&f.children, depth + 1);
+        }
+    }
 }
 
 fn decode(args: crate::args::DecodeArgs) -> Result<u8> {

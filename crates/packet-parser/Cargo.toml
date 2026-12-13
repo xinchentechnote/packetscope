@@ -13,5 +13,12 @@ bytes = { workspace = true }
 smol_str = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "interpreter"
+harness = false
+
 [lints]
 workspace = true

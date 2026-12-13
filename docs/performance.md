@@ -50,6 +50,20 @@
 | Schema 解析 | ≥ 300 MB/s | P4 交付后测 | — |
 | Flow 查找 | ≥ 5M/s | P3 交付后测 | — |
 
+## interpreter 基线（criterion，2026-12-13，同机）
+
+| 用例 | 数据量 | 中位延迟 | 说明 |
+| --- | --- | --- | --- |
+| chat header（u16 标量） | 6 B | 279 ns | dispatch 路径（summary 用） |
+| chat header + 变体（VarStr） | 29 B | 808 ns | 完整字段树（含合成前缀字段） |
+
+> 对照架构目标（§9.3 Schema 解析 ≥ 300 MB/s）：29B/808ns ≈ 36 MB/s —— 单条
+> 小消息的绝对延迟 ~0.8µs（GUI 惰性解析 + CLI 全量解析均无感知）；
+> 吞吐未达标的主因是指令解释 + 每字段分配。**判断**：字段树构建的分配
+> 占主导，列入 Backlog（Arena/Slab 候选）；对照目标是"大文件流式解析"
+> 场景，P6 大文件测试再评估。
+> 复现：`cargo bench -p packet-parser --bench interpreter -- --sample-size=30 --warm-up-time=1`
+
 ## 复现
 
 ```bash

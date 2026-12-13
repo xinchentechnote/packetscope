@@ -15,9 +15,13 @@
 //! Phase 4 交付。
 
 pub mod analyzer;
+pub mod interpreter;
+pub mod program;
 pub mod registry;
 
-pub use analyzer::SchemaAnalyzer;
+pub use analyzer::{ProtocolAnalyzer, SchemaAnalyzer};
+pub use interpreter::run;
+pub use program::{FieldProgram, ProgramCompiler};
 pub use registry::{ProtocolRegistry, RegistryError};
 
 /// 解析器错误。

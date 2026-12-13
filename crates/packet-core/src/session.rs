@@ -189,6 +189,26 @@ impl Session {
         self.messages.len()
     }
 
+    /// 按序号取消息（O(1)，ID 从 1 连续）。
+    pub fn message(&self, id: packet_model::MessageId) -> Option<&Arc<DecodedMessage>> {
+        let idx = id.0.checked_sub(1)? as usize;
+        self.messages.get(idx).filter(|m| m.id == id)
+    }
+
+    /// 替换一条消息（详情缓存写回；整 Arc 替换避免共享可变）。
+    pub fn replace_message(&mut self, msg: Arc<DecodedMessage>) {
+        let idx = msg
+            .id
+            .0
+            .checked_sub(1)
+            .and_then(|v| usize::try_from(v).ok());
+        if let Some(idx) = idx
+            && self.messages.get(idx).is_some_and(|m| m.id == msg.id)
+        {
+            self.messages[idx] = msg;
+        }
+    }
+
     /// 首包时间。
     pub fn first_timestamp(&self) -> Option<Timestamp> {
         self.first_timestamp

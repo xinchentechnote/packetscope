@@ -233,7 +233,14 @@ impl Parser {
                 }
                 Tok::Ident(ref kw) if kw == "framing" => {
                     self.advance();
-                    schema.framing = self.parse_framing()?;
+                    let (mut spec, explicit_endian) = self.parse_framing()?;
+                    // 未显式声明的 length_prefix 字节序 → 协议默认 endian
+                    if let (packet_framing::FramingSpec::LengthPrefix { endian, .. }, None) =
+                        (&mut spec, explicit_endian)
+                    {
+                        *endian = schema.default_endian;
+                    }
+                    schema.framing = spec;
                 }
                 Tok::Ident(ref kw) if kw == "header" => {
                     self.advance();
@@ -413,13 +420,13 @@ impl Parser {
         })
     }
 
-    fn parse_framing(&mut self) -> Result<FramingSpec, DslError> {
+    fn parse_framing(&mut self) -> Result<(FramingSpec, Option<Endian>), DslError> {
         let (line, col) = self.here();
         let kind = self.advance();
         match kind.tok {
             Tok::Ident(ref s) if s == "per_datagram" => {
                 self.expect(&Tok::Semicolon, "';'")?;
-                Ok(FramingSpec::PerDatagram)
+                Ok((FramingSpec::PerDatagram, None))
             }
             Tok::Ident(ref s) if s == "length_prefix" => {
                 self.expect(&Tok::LBrace, "'{'")?;
@@ -482,14 +489,17 @@ impl Parser {
                 self.expect(&Tok::RBrace, "'}'")?;
                 let _ = self.eat(&Tok::Semicolon); // 分号可选（规格 §3）
                 let _ = (line, col);
-                Ok(FramingSpec::LengthPrefix {
-                    offset,
-                    len_bytes: width,
-                    endian: endian.unwrap_or(Endian::Big),
-                    includes_header,
-                    min_len,
-                    max_len,
-                })
+                Ok((
+                    FramingSpec::LengthPrefix {
+                        offset,
+                        len_bytes: width,
+                        endian: endian.unwrap_or(Endian::Big),
+                        includes_header,
+                        min_len,
+                        max_len,
+                    },
+                    endian,
+                ))
             }
             Tok::Ident(ref s) if s == "fixed" => {
                 self.expect(&Tok::LBrace, "'{'")?;
@@ -500,7 +510,7 @@ impl Parser {
                 self.expect(&Tok::Semicolon, "';'")?;
                 self.expect(&Tok::RBrace, "'}'")?;
                 let _ = self.eat(&Tok::Semicolon);
-                Ok(FramingSpec::Fixed { len })
+                Ok((FramingSpec::Fixed { len }, None))
             }
             Tok::Ident(ref s) if s == "delimiter" => {
                 self.expect(&Tok::LBrace, "'{'")?;
@@ -535,11 +545,14 @@ impl Parser {
                 }
                 self.expect(&Tok::RBrace, "'}'")?;
                 let _ = self.eat(&Tok::Semicolon);
-                Ok(FramingSpec::Delimiter {
-                    pattern,
-                    keep,
-                    max_len,
-                })
+                Ok((
+                    FramingSpec::Delimiter {
+                        pattern,
+                        keep,
+                        max_len,
+                    },
+                    None,
+                ))
             }
             Tok::Ident(ref s) if s == "header_calc" => {
                 self.expect(&Tok::LBrace, "'{'")?;
@@ -567,14 +580,17 @@ impl Parser {
                 let Some(body) = expr else {
                     return self.err("header_calc 需要 'total = <表达式>;'");
                 };
-                Ok(FramingSpec::HeaderCalc {
-                    header_len,
-                    expr: int_expr_to_len_expr(IntExpr::Add(
-                        Box::new(body),
-                        Box::new(IntExpr::Const(header_len as u64)),
-                    )),
-                    max_len,
-                })
+                Ok((
+                    FramingSpec::HeaderCalc {
+                        header_len,
+                        expr: int_expr_to_len_expr(IntExpr::Add(
+                            Box::new(body),
+                            Box::new(IntExpr::Const(header_len as u64)),
+                        )),
+                        max_len,
+                    },
+                    None,
+                ))
             }
             Tok::Ident(ref s) if s == "custom" => {
                 self.expect(&Tok::LBrace, "'{'")?;
@@ -595,7 +611,7 @@ impl Parser {
                 self.expect(&Tok::Semicolon, "';'")?;
                 self.expect(&Tok::RBrace, "'}'")?;
                 let _ = self.eat(&Tok::Semicolon);
-                Ok(FramingSpec::Custom { impl_id: id })
+                Ok((FramingSpec::Custom { impl_id: id }, None))
             }
             other => Err(DslError::Parse {
                 line,

@@ -11,6 +11,7 @@ bytes = { workspace = true }
 packet-capture = { workspace = true, default-features = false }
 packet-decode = { workspace = true }
 packet-flow = { path = "../packet-flow" }
+smol_str = { workspace = true }
 packet-parser = { workspace = true }
 packet-framing = { workspace = true }
 packet-dsl = { workspace = true }

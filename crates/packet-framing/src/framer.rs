@@ -41,8 +41,9 @@ pub enum ResyncAction {
 /// - 声称帧长超过 `FramingSpec` 上限时必须自行报错放弃，不允许无限制缓冲；
 /// - `on_gap` 在 strict/abandoned 两种语义下做出正确的同步决策。
 pub trait MessageFramer: Send {
-    /// 推入一段连续流数据（`at` 为流偏移），完整消息追加到 `out`。
-    fn on_data(&mut self, data: &Bytes, at: u64, out: &mut Vec<FramedMessage>);
+    /// 推入一段连续流数据（`at` 为流偏移，`span` 为贡献报文区间），
+    /// 完整消息追加到 `out`。
+    fn on_data(&mut self, data: &Bytes, at: u64, span: PacketSpan, out: &mut Vec<FramedMessage>);
 
     /// 重组层报告缺失区间时的同步决策。
     fn on_gap(&mut self, gap: GapSpan, abandoned: bool) -> ResyncAction;
