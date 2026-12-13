@@ -34,6 +34,7 @@ toml = "1.2"
 clap = { version = "4.6", features = ["derive"] }
 pcap = "2.5"
 pcap-file = "3.0"
+ctrlc = "3.5"
 rustc-hash = "2"
 eframe = "0.38"
 

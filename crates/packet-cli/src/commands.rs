@@ -24,14 +24,126 @@ pub fn run(cli: Cli) -> Result<u8> {
         }
         Command::Analyze(args) => analyze(args),
         Command::Decode(args) => decode(args),
-        Command::Capture(_) => {
-            bail!("`capture` 将在 Phase 5 提供：实时抓包 / BPF 过滤 / 落盘 / 统计 / 暂停恢复")
-        }
+        Command::Capture(args) => capture(args),
         Command::Stream(args) => stream(args),
         Command::Validate(args) => validate_schema(&args.schema),
         Command::Protocols(args) => protocols(args),
         Command::Replay(_) => bail!("`replay` 将在 Phase 6 提供：按捕获时序回放与速度控制"),
     }
+}
+
+#[cfg(not(feature = "libpcap"))]
+fn capture(_args: crate::args::CaptureArgs) -> Result<u8> {
+    bail!("当前构建未启用 libpcap（Windows 需安装 Npcap SDK 后以 default feature 构建）");
+}
+
+#[cfg(feature = "libpcap")]
+fn capture(args: crate::args::CaptureArgs) -> Result<u8> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    let iface = args.interface.clone().ok_or_else(|| {
+        anyhow::anyhow!("必须指定网卡（-i en0 或 `packetscope interfaces` 查看）")
+    })?;
+
+    // Ctrl-C → stop 信号
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let stop = stop.clone();
+        ctrlc::set_handler(move || {
+            stop.store(true, Ordering::Relaxed);
+        })
+        .map_err(|e| anyhow::anyhow!("Ctrl-C 处理器安装失败: {e}"))?;
+    }
+
+    let cfg = packet_capture::CaptureConfig {
+        interface: Some(iface.clone()),
+        filter: args.filter.clone(),
+        snaplen: args.snaplen.unwrap_or(65_535),
+        promiscuous: true,
+        buffer_size: args.buffer_size,
+        immediate_mode: true,
+        read_timeout: std::time::Duration::from_secs(1),
+    };
+    let source = packet_capture::LiveCaptureSource::open(&cfg, stop.clone())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    eprintln!(
+        "抓包 {} (filter: {}) —— Ctrl-C 停止",
+        iface,
+        args.filter.as_deref().unwrap_or("无 BPF")
+    );
+
+    // 协议（可选）
+    let mut engine = packet_core::AnalysisEngine::new_default();
+    if let Some(protocol) = &args.protocol {
+        let path = locate_schema(protocol)?;
+        let src = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow::anyhow!("读取 {}: {e}", path.display()))?;
+        let name = engine.load_protocol(&src, &path.display().to_string())?;
+        eprintln!("协议 {name} 已加载（{}）", path.display());
+    }
+
+    // 落盘
+    let sink = args.output.clone();
+
+    // duration 到达即设 stop（max-packets 由结束统计判断）
+    if let Some(d) = args.duration {
+        let stop_limits = stop.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            loop {
+                if stop_limits.load(Ordering::Relaxed) {
+                    break;
+                }
+                if start.elapsed().as_secs() >= d {
+                    stop_limits.store(true, Ordering::Relaxed);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+    }
+
+    let run = packet_core::live::run_live(Box::new(source), engine, stop.clone(), sink.as_deref())?;
+
+    // 主线程：周期打印进度（每秒），stop 后 join
+    let counters = run.counters();
+    let started = Instant::now();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if started.elapsed().as_secs() >= 1 {
+            eprintln!(
+                "[{:>4}s] packets={} flows={} messages={} qdrop={}",
+                started.elapsed().as_secs(),
+                counters.processed.load(Ordering::Relaxed),
+                counters.flows_closed.load(Ordering::Relaxed),
+                counters.messages.load(Ordering::Relaxed),
+                counters.queue_dropped.load(Ordering::Relaxed),
+            );
+        }
+    }
+
+    let engine = run.join()?;
+    let stats = engine.final_capture_stats();
+    let session = engine.session();
+    eprintln!();
+    eprintln!("=== 抓包结束 ===");
+    eprintln!(
+        "处理 {} 包 / {} 流 / {} 消息；libpcap 丢包 {}（内核）+ {}（网卡）",
+        session.packet_count(),
+        session.finished_flows().count(),
+        session.message_count(),
+        stats.map(|s| s.dropped).unwrap_or(0),
+        stats.map(|s| s.dropped_by_interface).unwrap_or(0),
+    );
+    if let Some(out) = &sink {
+        eprintln!("已保存 {}", out.display());
+    }
+    Ok(0)
 }
 
 fn stream(args: crate::args::StreamArgs) -> Result<u8> {

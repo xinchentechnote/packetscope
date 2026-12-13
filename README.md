@@ -33,7 +33,7 @@ trait 接口、CLI/GUI 骨架、CI。阶段计划见架构文档 §16，权威�
 | P2 | PCAP 离线分析（CLI：L2-L4 解码 / analyze / decode） | ✅ |
 | P3 | TCP Flow 与流重组（CLI：stream） | ✅ |
 | P4 | DSL Framing 与字段解析引擎（CLI：validate / protocols / analyze --protocol） | ✅ |
-| P5 | 实时抓包（CLI：capture） | ⬜ |
+| P5 | 实时抓包（CLI：capture，Ctrl-C/落盘/实时解析） | ✅ |
 | P6 | 协议分析平台（PacketDSL 导入 / 导出 / 回归 / 插件 / replay） | ⬜ |
 | P7 | GUI 完整桌面端（基于冻结内核一次交付） | ⬜ |
 
@@ -53,7 +53,13 @@ cargo run -p packet-cli -- analyze --input capture.pcapng --format json
 # 单包深解析（Phase 2）：层树 + 三栏 Hex
 cargo run -p packet-cli -- decode --input capture.pcap --packet-id 3
 
-# 其余命令（stream/capture/validate/...）标注了交付阶段
+# 实时抓包（P5）：Ctrl-C 停止，落盘 + 实时协议解析
+cargo run -p packet-cli -- capture -i lo0 -f "tcp port 9001" -o live.pcap -p chat
+
+# TCP 流重组（P3）：双向数据 + 缺失/重传注记
+cargo run -p packet-cli -- stream --input live.pcap --flow-id 1 --format annotated
+
+# 其余命令（validate/protocols）
 cargo run -p packet-cli -- --help
 ```
 

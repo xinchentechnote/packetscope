@@ -27,7 +27,13 @@
   `6c39a0c`（PSL 规格）；CI 三平台绿
 - ✅ **P2 离线分析**（commit `4ecd7b6`）—— 离线读取/解码/CLI/基线 21.6M pps
 - ✅ **P3 TCP 流** —— 重组器全量 + FlowEngine + `stream` 命令（限制清单 L1-L10）
-- ✅ **P4 DSL 解析**（commit 本次）—— PSL 全链路（lexer/parser/validate，
+- ✅ **P5 实时抓包**（commit 本次）—— LiveCaptureSource（非阻塞轮询 +
+  stop 信号 + BPF 校验 + Savefile 落盘）；LiveRun 编排（capture/analysis
+  两线程 + bounded 8192 channel 丢帧背压 + ingest_packet 共用路径）；
+  CLI `capture`（Ctrl-C / duration / max-packets / 统计打印 / -o 落盘 /
+  -p 实时协议解析）；**实测冒烟**（macOS lo0：真实 TCP 交互 → 双向流重组
+  C→S 60B / S→C 19B Complete、丢包 0、落盘读回闭环）
+- ✅ **P4 DSL 解析** —— PSL 全链路（lexer/parser/validate，
   chat.psl + sse_order.psl 全文验收）；六种 Framer（length_prefix 含 LE/BE
   与畸形重同步）；FieldProgram 编译/解释器（合成字段 D3 / when / bits /
   checksum / enum / repeat / 内联提升 TypeRef）；dispatch summary；
@@ -75,14 +81,14 @@
 | 验收 | 端到端集成测试：CHAT 协议 × 跨 segment 拆分消息 → 字段树 offset/len/值全断言（`offset+len ⊆ frame`）；错误 DSL / 残缺数据不 panic（fuzz + proptest）；interpreter 808ns/消息；**实测 analyze --protocol 输出完整字段树（含跨段消息）** |
 | 涉及 crate | packet-dsl / packet-framing / packet-parser / packet-filter / packet-cli |
 
-### P5 实时抓包（CLI）⬜
+### P5 实时抓包（CLI）✅（2026-12-13）
 
 **目标**：`packetscope capture` 实时采集 + 实时解析 + 落盘。
 
 | 项 | 内容 |
 | --- | --- |
-| 交付物 | live capture 源 + BPF 编译校验；三线程模型（capture/analysis/sink）+ bounded channel 背压；libpcap savefile 落盘；统计输出；Ctrl-C 优雅停止 |
-| 验收 | macOS/Linux 实测冒烟清单（丢包统计、暂停恢复语义、停止落盘完整）；Windows 离线回归绿 |
+| 交付物 | `LiveCaptureSource`（非阻塞轮询 + `Arc<AtomicBool>` stop 信号——读超时方案的超时行为跨平台不确定，非阻塞行为完全确定；BPF `pcap_compile` 失败即 `InvalidFilter`；Savefile 落盘）；`LiveRun` 编排（capture/analysis 两线程 + bounded 8192 channel 丢帧背压；落盘内嵌 capture 线程——与架构三线程图的差异已记录为 ADR-1 简化）；`ingest_packet` 抽出（live/offline 共用 pipeline 路径）；CLI `capture`（Ctrl-C handler / --duration / --max-packets / 每秒进度 / 结束统计） |
+| 验收 | live_pipeline 3 测试（MockSource 走 live 路径含协议解析 / stop 终止 / 落盘读回闭环）；**真实冒烟**（macOS lo0 19002 端口：nc 式交互 → 11 包双向重组 C→S 60B S→C 19B Complete、libpcap 丢包 0、--duration 8s 自动停止、落盘文件 `stream` 命令验证）；Windows 离线回归（CI no-default-features） |
 
 ### P6 协议分析平台 ⬜
 

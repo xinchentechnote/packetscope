@@ -18,6 +18,8 @@
 mod config;
 mod error;
 mod iface;
+#[cfg(feature = "libpcap")]
+mod live;
 mod mock;
 mod offline;
 mod pcapng;
@@ -26,6 +28,8 @@ mod source;
 pub use config::CaptureConfig;
 pub use error::CaptureError;
 pub use iface::{InterfaceInfo, list_interfaces};
+#[cfg(feature = "libpcap")]
+pub use live::LiveCaptureSource;
 pub use mock::MockSource;
 pub use offline::PcapFileSource;
 pub use pcapng::{BufReaderWrap, PcapngFileSource};

@@ -20,17 +20,17 @@ pub struct Cli {
 pub enum Command {
     /// 列出可用网卡
     Interfaces,
-    /// 实时抓包（Phase 5 提供）
+    /// 实时抓包（libpcap；Ctrl-C 停止；落盘/协议解析可选）
     Capture(CaptureArgs),
-    /// 分析 PCAP/PCAPNG 文件（Phase 2 提供）
+    /// 分析 PCAP/PCAPNG 文件（离线；--protocol 启用 DSL 解析）
     Analyze(AnalyzeArgs),
-    /// 查看指定 TCP 流 / Follow Stream（Phase 3 提供）
+    /// 查看指定 TCP 流 / Follow Stream（双向重组数据）
     Stream(StreamArgs),
-    /// 深度解析单条报文（Phase 2 提供）
+    /// 深度解析单条报文（分层 + Hex）
     Decode(DecodeArgs),
-    /// 校验协议 Schema（Phase 4 提供）
+    /// 校验协议 Schema（词法/语法/语义）
     Validate(ValidateArgs),
-    /// 列出已注册协议（Phase 4 提供）
+    /// 列出已注册协议（扫描 .psl 文件）
     Protocols(ProtocolsArgs),
     /// 按捕获时序回放（Phase 6 提供）
     Replay(ReplayArgs),

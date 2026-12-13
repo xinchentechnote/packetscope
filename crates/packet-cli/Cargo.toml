@@ -17,6 +17,7 @@ packet-capture = { workspace = true, default-features = false }
 clap = { workspace = true }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
+ctrlc = { workspace = true }
 
 [features]
 default = ["libpcap"]

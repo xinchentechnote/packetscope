@@ -29,6 +29,8 @@ pub struct AnalysisEngine {
     framers: BTreeMap<(u64, u8), Box<dyn packet_framing::MessageFramer>>,
     /// 消息 ID 分配器（Session.messages 与之一一对应）。
     next_message_id: u64,
+    /// capture 统计终值（live 结束时由 Done 标记写入）。
+    final_capture_stats: Option<packet_capture::CaptureStats>,
 }
 
 impl AnalysisEngine {
@@ -46,6 +48,7 @@ impl AnalysisEngine {
             analyzer: None,
             framers: BTreeMap::new(),
             next_message_id: 1,
+            final_capture_stats: None,
         }
     }
 
@@ -97,6 +100,16 @@ impl AnalysisEngine {
     /// 数据会话（报文 / 流 / 消息）。
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    /// capture 统计终值（live 结束时写入）。
+    pub fn set_final_capture_stats(&mut self, stats: packet_capture::CaptureStats) {
+        self.final_capture_stats = Some(stats);
+    }
+
+    /// capture 统计终值。
+    pub fn final_capture_stats(&self) -> Option<packet_capture::CaptureStats> {
+        self.final_capture_stats
     }
 
     /// 数据会话（可变；测试与导入用）。
@@ -186,26 +199,28 @@ impl AnalysisEngine {
     /// P4 起：framing → parser 逐段接入。
     pub fn run_offline(&mut self, mut source: Box<dyn CaptureSource>) -> Result<(), CoreError> {
         while let Some(pkt) = source.next_packet()? {
-            let id = pkt.id;
-            let link_type = pkt.link_type;
-            self.session.push_packet(Arc::new(pkt));
-            let layers = self.session.decoded(id).cloned().unwrap_or_default();
-            if let Some(TransportLayer::Tcp(tcp)) = &layers.transport
-                && let Some(ip) = &layers.ip
-            {
-                let src = IpEndpoint::new(ip.src, tcp.src_port);
-                let dst = IpEndpoint::new(ip.dst, tcp.dst_port);
-                // push_packet 后 pkt 已入库；用会话内共享引用驱动引擎
-                if let Some(pkt_ref) = self.session.packet(id) {
-                    let events = self.flow_engine.on_tcp_packet(pkt_ref, tcp, src, dst);
-                    self.handle_flow_events(events);
-                }
-            }
-            let _ = link_type;
+            self.ingest_packet(&pkt);
         }
         let events = self.flow_engine.on_capture_end();
         self.handle_flow_events(events);
         Ok(())
+    }
+
+    /// 单包入库 + pipeline（decode → flow → framer）；live/offline 共用路径。
+    pub fn ingest_packet(&mut self, pkt: &packet_model::CapturedPacket) {
+        let id = pkt.id;
+        self.session.push_packet(Arc::new(pkt.clone()));
+        let layers = self.session.decoded(id).cloned().unwrap_or_default();
+        if let Some(TransportLayer::Tcp(tcp)) = &layers.transport
+            && let Some(ip) = &layers.ip
+        {
+            let src = IpEndpoint::new(ip.src, tcp.src_port);
+            let dst = IpEndpoint::new(ip.dst, tcp.dst_port);
+            if let Some(pkt_ref) = self.session.packet(id) {
+                let events = self.flow_engine.on_tcp_packet(pkt_ref, tcp, src, dst);
+                self.handle_flow_events(events);
+            }
+        }
     }
 
     /// FlowEngine 事件 → Session 数据。
@@ -267,13 +282,6 @@ impl AnalysisEngine {
                 }
             }
         }
-    }
-
-    /// 实时抓包（三线程模型 + bounded channel，docs/architecture.md §9.1）。
-    pub fn start_live(&mut self, _source: Box<dyn CaptureSource>) -> Result<(), CoreError> {
-        Err(CoreError::NotImplemented {
-            phase: "Phase 5（实时抓包）",
-        })
     }
 }
 
@@ -442,14 +450,5 @@ mod tests {
         } else {
             panic!("expected parsed detail");
         }
-    }
-
-    #[test]
-    fn live_capture_stub_is_honest() {
-        let mut engine = AnalysisEngine::new(Config::default(), ProtocolRegistry::new());
-        let err = engine
-            .start_live(Box::new(MockSource::new(LinkType::Ethernet)))
-            .unwrap_err();
-        assert!(err.to_string().contains("Phase 5"));
     }
 }
