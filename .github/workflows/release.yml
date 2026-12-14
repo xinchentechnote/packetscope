@@ -25,12 +25,11 @@ jobs:
           # Linux arm64（公共仓库免费 arm runner）
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          # macOS Apple Silicon
+          # macOS 双架构在同一 arm64 runner 上构建（Apple 工具链原生支持
+          # x86_64-apple-darwin 交叉编译，规避 Intel mac runner 容量排队）
           - os: macos-latest
             target: aarch64-apple-darwin
-          # macOS Intel
-          - os: macos-13
-            target: x86_64-apple-darwin
+            extra_target: x86_64-apple-darwin
           # Windows：runner 无 Npcap SDK，以 --no-default-features 构建
           #（离线分析 / 协议解析全功能；实时抓包需本机安装 Npcap 后源码构建）
           - os: windows-latest
@@ -40,6 +39,8 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }} ${{ matrix.extra_target }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -47,26 +48,38 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libpcap-dev
 
-      - name: Build
+      - name: Build (native)
         shell: bash
         run: |
           if [ "${{ matrix.no_default_features }}" = "true" ]; then
-            cargo build --release -p packet-cli --no-default-features
+            cargo build --release -p packet-cli --no-default-features --target ${{ matrix.target }}
           else
-            cargo build --release -p packet-cli
+            cargo build --release -p packet-cli --target ${{ matrix.target }}
           fi
+
+      - name: Build (cross x86_64-apple-darwin)
+        if: matrix.extra_target
+        shell: bash
+        run: cargo build --release -p packet-cli --target ${{ matrix.extra_target }}
 
       - name: Package
         shell: bash
         run: |
-          DIR="packetscope-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "$DIR/protocols"
-          cp target/release/packetscope* "$DIR/" 2>/dev/null || true
-          rm -f "$DIR"/*.d "$DIR"/*.rlib
-          cp README.md LICENSE CHANGELOG.md "$DIR/"
-          cp -r protocols "$DIR/protocols"
-          tar czf "$DIR.tar.gz" "$DIR"
-          sha256sum "$DIR.tar.gz" > "$DIR.tar.gz.sha256"
+          TAG="${GITHUB_REF_NAME#v}"
+          for T in ${{ matrix.target }} ${{ matrix.extra_target }}; do
+            [ -z "$T" ] && continue
+            DIR="packetscope-${GITHUB_REF_NAME}-$T"
+            mkdir -p "$DIR/protocols"
+            BIN="target/release/packetscope"
+            [ -f "target/$T/release/packetscope" ] && BIN="target/$T/release/packetscope"
+            [ -f "target/$T/release/packetscope.exe" ] && BIN="target/$T/release/packetscope.exe"
+            cp "$BIN" "$DIR/packetscope"
+            [ -f "target/$T/release/packetscope.exe" ] && cp "target/$T/release/packetscope.exe" "$DIR/packetscope.exe"
+            cp README.md LICENSE CHANGELOG.md "$DIR/"
+            cp -r protocols "$DIR/protocols"
+            tar czf "$DIR.tar.gz" "$DIR"
+            sha256sum "$DIR.tar.gz" > "$DIR.tar.gz.sha256"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
