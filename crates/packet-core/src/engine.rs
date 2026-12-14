@@ -215,26 +215,6 @@ impl AnalysisEngine {
         let id = pkt.id;
         self.session.push_packet(Arc::new(pkt.clone()));
         let layers = self.session.decoded(id).cloned().unwrap_or_default();
-        eprintln!(
-            "DBG ingest id={id} tcp={} udp={} ip={} payload_len={}",
-            matches!(
-                layers.transport,
-                Some(packet_decode::TransportLayer::Tcp(_))
-            ),
-            matches!(
-                layers.transport,
-                Some(packet_decode::TransportLayer::Udp(_))
-            ),
-            layers.ip.is_some(),
-            layers
-                .transport
-                .as_ref()
-                .map(|t| match t {
-                    packet_decode::TransportLayer::Tcp(t) => t.payload.len(),
-                    packet_decode::TransportLayer::Udp(u) => u.payload.len(),
-                })
-                .unwrap_or(0),
-        );
         match (&layers.transport, &layers.ip) {
             (Some(TransportLayer::Tcp(tcp)), Some(ip)) => {
                 let src = IpEndpoint::new(ip.src, tcp.src_port);

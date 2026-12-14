@@ -342,13 +342,6 @@ fn run_range(
                 };
                 let computed =
                     compute_checksum(*algo, &ctx.frame[calc_start as usize..ctx.offset as usize]);
-                eprintln!(
-                    "DBG chk {} start={} end={} computed={computed:#06X} expected={:#06X}",
-                    name,
-                    calc_start,
-                    ctx.offset,
-                    expected.as_u64().unwrap_or(0)
-                );
                 let status = if computed == expected.as_u64().unwrap_or(u64::MAX) {
                     FieldStatus::Ok
                 } else {
