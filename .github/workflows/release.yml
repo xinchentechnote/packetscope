@@ -1,0 +1,103 @@
+name: Release
+
+# tag 推送触发多平台构建，产物自动挂到 GitHub Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86_64：libpcap 实时抓包可用
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          # Linux arm64（公共仓库免费 arm runner）
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          # macOS Apple Silicon
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          # macOS Intel
+          - os: macos-13
+            target: x86_64-apple-darwin
+          # Windows：runner 无 Npcap SDK，以 --no-default-features 构建
+          #（离线分析 / 协议解析全功能；实时抓包需本机安装 Npcap 后源码构建）
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            no_default_features: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install libpcap (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libpcap-dev
+
+      - name: Build
+        shell: bash
+        run: |
+          if [ "${{ matrix.no_default_features }}" = "true" ]; then
+            cargo build --release -p packet-cli --no-default-features
+          else
+            cargo build --release -p packet-cli
+          fi
+
+      - name: Package
+        shell: bash
+        run: |
+          DIR="packetscope-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "$DIR/protocols"
+          cp target/release/packetscope* "$DIR/" 2>/dev/null || true
+          rm -f "$DIR"/*.d "$DIR"/*.rlib
+          cp README.md LICENSE CHANGELOG.md "$DIR/"
+          cp -r protocols "$DIR/protocols"
+          tar czf "$DIR.tar.gz" "$DIR"
+          sha256sum "$DIR.tar.gz" > "$DIR.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: |
+            packetscope-*.tar.gz
+            packetscope-*.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Extract release notes
+        shell: bash
+        run: |
+          # 提取 CHANGELOG 中首个版本段落作为 Release Notes
+          awk '/^## \[v/{n++} n==1' CHANGELOG.md > release_notes.md
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: release_notes.md
+          files: dist/*
+          make_latest: true

@@ -1,0 +1,66 @@
+# Changelog
+
+本文件记录用户可见的变更；语义化版本，`Unreleased` 段落随阶段推进维护。
+
+## [v0.1.0] — 2026-12-14
+
+基于 Rust + PCAP + TCP 流重组 + DSL 的可视化网络协议分析器首个功能版本。
+目标：替代「Wireshark + Lua 插件 + tcpdump」在自定义二进制协议调试场景中的组合。
+
+### 离线分析（P2）
+
+- 经典 pcap 自研 reader（µs/ns 魔数、大端/小端、caplen 卫兵，无 libpcap 依赖）+ pcapng（pcap-file，EPB/多接口/if_tsresol）
+- L2–L4 解码：Ethernet（含 802.1Q/Q-in-Q VLAN 穿越）、IPv4（校验和/分片检测）、IPv6（扩展头链/原子分片）、TCP、UDP，及 RawIp/BSD loopback/Linux SLL 链路
+- 解码永不失败（ADR-5）：畸形输入产出「部分层 + issues」，proptest + fuzz 背书
+- **decode 吞吐实测 21.6M pps / 21.9 GB/s**（Apple M4 Pro，criterion）
+
+### TCP 流重组（P3）
+
+- 全量重组状态机：wrapping 序列号数学、乱序 BTreeMap 缓冲、first-wins 重叠裁剪、strict 交付、gap 清算、FIN/RST、pending 上限卫兵
+- FlowEngine：SYN 复用检测、空闲驱逐、EOF 清算、终态快照
+- proptest 三性质（分片不变性 / 重传不重复 / 偏移有界不重叠）512×3 cases
+- 顺序流重组 **1.39 GB/s**（目标 800 MB/s）
+- 限制清单 L1–L10 见 `docs/tcp-reassembly.md`
+
+### DSL 协议解析（P4）
+
+- PSL（PacketScope Schema Language）全链路：lexer → 递归下降 parser → 语义校验器（语法规格冻结于 `docs/psl-spec.md` V1.0）
+- 六种消息框定：length_prefix（含 includes_header=false）、fixed、delimiter、header_calc（LenExpr）、custom、per_datagram
+- FieldProgram 解释器：字段级 offset/length 注记（Hex 联动）、合成前缀字段、when 条件、bits（msb/lsb）、checksum（CRC16/CRC32/XOR/Add）、repeat（三种计数来源）、内联对象提升、枚举
+- dispatch 摘要（便宜路径）+ 惰性字段树
+- **GLSE 全覆盖协议族**：五份示例 Schema 逐项覆盖全部语法，端到端字段树断言 + checksum 独立实现交叉验证
+
+### 实时抓包（P5）
+
+- libpcap 实时捕获（非阻塞轮询 + stop 信号，BPF 编译校验）
+- capture/analysis 两线程 + bounded channel 丢帧背压（ADR-1）
+- Ctrl-C 优雅停止、`--duration`/`--max-packets` 自动停止、实时进度统计
+- 抓包落盘（经典 pcap，Windows CI 亦可验证写入路径）
+- `-p` 实时协议解析（与离线共用 pipeline）
+
+### CLI 命令
+
+```
+packetscope interfaces                       # 列出网卡
+packetscope analyze --input f.pcap --protocol chat [--format json]
+packetscope decode   --input f.pcap --packet-id 3
+packetscope stream   --input f.pcap --flow-id 1 [--format annotated]
+packetscope capture  -i en0 -f "tcp port 9001" -o live.pcap -p chat
+packetscope validate --schema proto.psl
+packetscope protocols
+```
+
+### 平台说明
+
+- macOS / Linux：全功能（实时抓包需 root 或能力授权）
+- Windows：离线分析与协议解析全功能可用（无 Npcap 依赖）；实时抓包需安装 Npcap 后从源码构建
+- 附件包内含 `packetscope` CLI、示例协议目录（protocols/）、README 与 LICENSE
+- `packetscope-gui` 当前为骨架窗口（P7 交付完整桌面端），随源码构建
+
+### 质量指标
+
+- 223 测试（单元 / 集成 / proptest / fuzz-ready）、fmt 零警告、clippy `-D warnings` 双 feature 配置
+- 三平台 CI（macOS / Ubuntu / Windows）
+- 基准数据与测试环境见 `docs/performance.md`；架构全文见 `docs/architecture.md`
+EOF
+echo "changelog written"
