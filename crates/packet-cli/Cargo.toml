@@ -10,6 +10,7 @@ name = "packetscope"
 path = "src/main.rs"
 
 [dependencies]
+tempfile = "3"
 packet-core = { workspace = true, default-features = false }
 packet-model = { workspace = true }
 packet-dsl = { workspace = true }
@@ -17,12 +18,15 @@ packet-capture = { workspace = true, default-features = false }
 clap = { workspace = true }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
-ctrlc = { workspace = true }
+ctrlc = { workspace = true, optional = true }
 
 [features]
 default = ["libpcap"]
 # 逐级转发：Windows 无 Npcap SDK 时 CI 以 --no-default-features 构建
-libpcap = ["packet-core/libpcap", "packet-capture/libpcap"]
+libpcap = ["packet-core/libpcap", "packet-capture/libpcap", "dep:ctrlc"]
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+packet-fixtures = { path = "../packet-fixtures" }

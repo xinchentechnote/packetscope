@@ -42,7 +42,8 @@
   **端到端闭环：跨 segment 拆分的消息经重组+framing+DSL 解析完整还原**；
   fuzz targets ×4（dsl_parse / field_program / decode / offline_reader）；
   interpreter 基线 808ns/消息（29B）
-- ⬜ P5 起待启动
+- ✅ **P5.1 离线验收通过，P5.2–P5.3 待启动** —— 进入 P6 前优先处理数据正确性、实时可靠性与资源控制。见[从需求到实现的优化计划](optimization-plan.md)，包含开发顺序、回归用例与放行条件。
+- ⬜ P6 协议分析平台、P7 GUI 待启动
 
 ## 阶段详情
 
@@ -90,6 +91,27 @@
 | --- | --- |
 | 交付物 | `LiveCaptureSource`（非阻塞轮询 + `Arc<AtomicBool>` stop 信号——读超时方案的超时行为跨平台不确定，非阻塞行为完全确定；BPF `pcap_compile` 失败即 `InvalidFilter`；Savefile 落盘）；`LiveRun` 编排（capture/analysis 两线程 + bounded 8192 channel 丢帧背压；落盘内嵌 capture 线程——与架构三线程图的差异已记录为 ADR-1 简化）；`ingest_packet` 抽出（live/offline 共用 pipeline 路径）；CLI `capture`（Ctrl-C handler / --duration / --max-packets / 每秒进度 / 结束统计） |
 | 验收 | live_pipeline 3 测试（MockSource 走 live 路径含协议解析 / stop 终止 / 落盘读回闭环）；**真实冒烟**（macOS lo0 19002 端口：nc 式交互 → 11 包双向重组 C→S 60B S→C 19B Complete、libpcap 丢包 0、--duration 8s 自动停止、落盘文件 `stream` 命令验证）；Windows 离线回归（CI no-default-features） |
+
+### P5.1 可信离线分析 ✅（2026-12-20）
+
+**2026-12-20 首批回归（T01 部分、T02）**。以 `cd1a08a` 为基线，C01 正常 CHAT 解析保持通过，C02 重叠填洞、C03 服务端乱序、C04 活跃长连接由失败转为通过。CLI、端到端测试和逐字节属性测试分别验证偏移、来源包、冲突位置及内容。详见 [TCP 重组设计](tcp-reassembly.md)。
+
+```sh
+cargo test --locked -p packet-cli --test offline
+cargo test --locked -p packet-reassembly -p packet-flow
+cargo test --locked -p packet-integration --test p3_tcp_streams
+```
+
+**第二批回归（T01 其余场景、T03–T05）**。原始评审脚本 C01–C13 已全部通过。[CLI 测试](../crates/packet-cli/tests/offline.rs) 使用仓库内生成的 pcap，并增加已知边界恢复、混合传输、纯握手、重叠冲突和文件保护检查。
+
+| 范围 | 行为 | 回归证据 |
+| --- | --- | --- |
+| C05–C06 消息状态 | 解析失败保留阶段和消息内偏移，字段错误保留字段树并汇总为 `partial` | [分析引擎](../crates/packet-core/src/engine.rs)、[行情位字段与 UDP](../crates/packet-integration/tests/p5_glse_full_coverage.rs) |
+| C07–C08 分帧 | 缺口前后数据分开处理。边界无法确认时保留原始数据并标明未解析范围。结束时报告残帧 | [分帧测试](../crates/packet-framing/tests/framers_test.rs) |
+| C09–C12 协议 | 传输层双向匹配、插件预检、按声明顺序校验字段路径，拒绝递归结构 | [PSL 校验](../crates/packet-dsl/tests/parser_acceptance.rs)、[解释器测试](../crates/packet-parser/src/analyzer.rs) |
+| C13 文件 | `analyze -o` 支持文本与 JSON Lines，`--summary` 单独写入 JSON。保护输入和协议文件 | [命令实现](../crates/packet-cli/src/commands.rs) |
+
+本地工作区默认配置通过 260 项测试，关闭默认 feature 通过 258 项。两套配置均通过 Clippy，格式及差异检查通过。P5.2 仍需完成实时采集、写盘、配置和发布验收，详见[优化计划](optimization-plan.md) T06–T09。
 
 ### P6 协议分析平台 ⬜
 

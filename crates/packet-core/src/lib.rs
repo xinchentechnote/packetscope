@@ -25,3 +25,5 @@ pub use events::{CaptureEndReason, SessionEvent};
 pub use session::Session;
 
 pub mod export;
+mod outcome;
+pub use outcome::{RunSummary, StreamIssue};

@@ -308,18 +308,21 @@ impl TcpStreamBuffer {
 pub enum ReassemblyEvent {
     Data { start_seq: u32, bytes: Bytes, stream_offset: u64,
            packets: PacketSpan },                                   // 连续段交付
-    SegmentFlag { kind: SegmentFlagKind, pkt: PacketId },            // Retransmit/OutOfOrder/OverlapMismatch/ZeroLen...
-    GapOpened { from: u32, to: u32 }, GapAbandoned { from: u32, to: u32 },
-    BufferOverflow { dropped_bytes: u64 },
+    SegmentFlag { kind: SegmentFlagKind, pkt: PacketId, stream_offset: u64 },            // Retransmit/OutOfOrder/OverlapMismatch/ZeroLen...
+    GapOpened { from: u64, to: u64 }, GapAbandoned { from: u64, to: u64 },
+    BufferOverflow { stream_offset: u64, dropped_bytes: u64 },
     StreamClosed { reason: CloseReason, integrity: StreamIntegrity },
 }
 
 // ── packet-framing ─────────────────────────────────────────────
 pub trait MessageFramer: Send {
     /// push 流数据；`at` 为 stream_offset；完整报文追加到 out。
-    fn on_data(&mut self, data: &Bytes, at: u64, out: &mut Vec<FramedMessage>);
+    fn on_data(&mut self, data: &Bytes, at: u64, span: PacketSpan, out: &mut Vec<FramedMessage>);
     /// 重组层报告洞/放弃时的同步策略。
-    fn on_gap(&mut self, gap: GapSpan, abandoned: bool) -> ResyncAction; // SkipTo{at}/Wait/ResyncScan{max}
+    fn on_gap(&mut self, gap: GapSpan, abandoned: bool) -> ResyncAction; // SkipTo / Wait / ResyncScan / Stop
+    fn incomplete(&self) -> Option<IncompleteFrame>;
+    fn finish(&mut self) -> Option<IncompleteFrame>;
+    fn take_discarded(&mut self) -> usize;
 }
 pub struct FramedMessage { pub bytes: Bytes, pub stream_offset: u64, pub packets: PacketSpan }
 
@@ -347,7 +350,7 @@ pub struct FieldDef {
 /// 注册表：名字 → schema → analyzer 工厂。GUI「切换 Schema 重新解析」= 换工厂重跑 pipeline。
 pub trait ProtocolAnalyzer: Send + Sync {
     fn name(&self) -> &str;
-    fn build_framer(&self) -> Box<dyn MessageFramer>;
+    fn build_framer(&self) -> Result<Box<dyn MessageFramer>, FramingError>;
     /// 惰性：先分派拿 summary，再 full parse。
     fn dispatch_summary(&self, msg: &FramedMessage) -> MessageSummary;
     fn parse_detail(&self, msg: &FramedMessage) -> Result<FieldTree, ParseFailure>;
@@ -380,29 +383,23 @@ impl AnalysisEngine {
 
 ```text
 push_segment(seq, payload):
-  payload.len == 0            → 纯 ACK/保活：仅更新 last_seen / 记 ZeroLen 事件（SYN/FIN 例外走 on_syn/on_fin）
-  next_seq == None            → midpoint 捕获：以首个数据段 seq 为锚点（isn=None），
-                                记 FlowAnomaly::MidpointCapture，交付数据（无法探测流首缺失，见限制 §6.3）
-  delta == 0                  → 顺序数据：交付 payload；随后 drain pending 中 next_seq 紧邻的段；
-                                若 fin_seq == next_seq → StreamClosed{Fin, Complete}
-  delta > 0                   → 与 pending 区间做重叠裁剪：
-                                - 全部为已交付内容的重传 → SegmentFlag::Retransmit
-                                - 含新字节 → 存入 pending(BTreeMap)，SegmentFlag::OutOfOrder；
-                                  若首次出现洞 → GapOpened{from:next_seq,to:seq}
-  delta < 0                   → seq+len <= next_seq：完全重复 → Retransmit
-                                seq+len > next_seq：部分重叠 → 裁剪后按 delta==0 处理；
-                                若重叠区字节与已交付不一致 → SegmentFlag::OverlapMismatch（first-wins，已交付字节不变更）
+  payload.len == 0            → 跳过数据处理，SYN/FIN 单独处理
+  next_seq == None            → 中途捕获，以首个数据段 seq 为锚点（isn=None）
+  delta < 0                   → 完全重复则标记 Retransmit，否则裁掉已交付前缀，按 delta == 0 处理
+  delta == 0                  → 无重叠则直接交付，否则按先到优先裁剪。依序交付紧邻的 pending 段
+  delta > 0                   → 按 64 位流偏移插入 pending，仅保留尚未缓存的区间
+  与 pending 存在字节冲突     → OverlapMismatch 标出本段首个冲突偏移，已交付区不回读
 ```
 
-**交付策略（重要决策）**：默认 **strict**——洞之后的数据滞留 `pending`，直到填洞、FIN、RST 或 **gap 超时**（默认 live 5s / offline 由 EOF 触发清算）。超时产生 `GapAbandoned`，此后把后续 pending 数据按序交付并标记 `StreamIntegrity::Missing{ranges}`。这样既保证「无洞时消息边界绝对正确」，又避免 live 场景永久卡死。`ReassemblyConfig { gap_timeout, mode: Strict|ResyncFast }` 可切换。
+**交付策略**。默认严格按序交付。缺口后的数据留在 `pending`，直到补洞或流清算。清算时先发出 `GapAbandoned`，再交付缺口后的数据。未补齐的区间记入 `Missing`，缓存发生过溢出时终态为 `Overflowed`。流诊断由 `AnalysisEngine::summary()` 汇总，独立的实时缺口定时器见[优化计划](optimization-plan.md) T08。
 
-**内存与上限**：`pending` 字节数超过 per-stream 上限（默认 4 MiB）→ `BufferOverflow` + 丢弃该流最旧乱序段并记洞；Flow 表超过 max_flows（默认 100k）→ 按空闲驱逐并 `FlowClosed{Evicted}`。所有上限可配置且事件可见。
+**内存与上限**。单方向缓存超过上限（默认 4 MiB）时，丢弃流偏移最小的乱序段并发出 `BufferOverflow`。流表满时目前拒绝新流。按空闲时间驱逐并报告 `Evicted` 属于 T08。
 
-**Flow 生命周期（packet-flow）**：规范化四元组（`FlowKey`）查 `FxHashMap`，O(1)。SYN 到达时若同 key 存在未关闭 flow → 旧 flow `Closed{Reuse}`（端口复用）；FIN 双向齐/RST/空闲超时（默认 300s，live 可调）/驱逐 → 关闭并对两个 stream 做 EOF 清算（FIN 时未填补的洞 → `Missing`）。双向流各自独立序列空间，互不推断。
+**流生命周期**。规范化四元组通过 `FxHashMap` 查找。同发起端同 ISN 的 SYN 重传保留原流，其他裸 SYN 命中已有流时关闭旧流并标记 `Reuse`。SYN+ACK 为发送方建立独立序列空间。FIN 在数据齐备时关闭对应方向，流快照在 RST、复用、空闲超时或捕获结束清算时生成。每流仅维护最新活动时间索引，默认空闲阈值为 300 秒。
 
 ### 6.2 数据与报文关联
 
-`ReassemblyEvent::Data` 携带：起始 seq（可换算 `stream_offset` = 已交付字节累计）、`Bytes`（重组区连续切片）、贡献 `PacketSpan`。Framer 将其框成 `FramedMessage{bytes, stream_offset, packets}`，后续 GUI 可从消息跳回报文、跳到流内偏移。
+`ReassemblyEvent::Data` 携带：起始 seq、64 位 `stream_offset`（包含已跳过的缺口）、`Bytes`（重组区连续切片）、贡献 `PacketSpan`。Framer 将其框成 `FramedMessage{bytes, stream_offset, packets}`，后续 GUI 可从消息跳回报文、跳到流内偏移。
 
 ### 6.3 与完整 TCP 协议栈的差距声明（诚实边界）
 
@@ -506,7 +503,7 @@ pub enum FramingSpec {
 }
 ```
 
-Framer 的公共防御逻辑：`max_len` 硬上限（默认 16 MiB）杜绝「长度字段声称 4GiB」式的内存攻击；状态机损坏时进入 `ResyncScan`（最多扫描 N 字节找下一合法边界或放弃该流解析并报告）。
+内建流式 Framer 校验最大帧长（上限 16 MiB）。重组器只向分帧层传递已放弃的缺口。定长协议按下一帧起点对齐，长度前缀和计算头协议仅在已知帧尾覆盖缺口时继续，分隔符协议丢弃后缀直至遇到完整分隔符。无法确认边界时停止该方向的分帧，Session 仍保存原始流片段。流关闭时引擎移除双向 Framer，调用 `finish()` 一次性提取残帧信息。
 
 ### 7.3 解析引擎两阶段（独立设计、独立测试）
 
@@ -611,14 +608,16 @@ flowchart LR
 | --- | --- | --- |
 | `packetscope interfaces` | — | 网卡列表（名称/描述/地址），JSON 可输出 |
 | `packetscope capture` | `-i/--interface, -f/--filter(BPF), -o/--output, -p/--protocol, --max-packets, --duration, --buffer-size, --snaplen, --format(text/json)` | 实时抓包+实时解析+落盘；Ctrl-C 优雅停止并输出统计 |
-| `packetscope analyze` | `--input, --protocol, --display-filter, --format(text/json/csv), --output, --stream-id, --stats` | 离线分析；JSON 行式输出（每报文一行，含字段树），exit code：0 正常 / 2 解析有失败 / 3 系统错误 |
+| `packetscope analyze` | `-i/--input, -p/--protocol, --format(text/json), -o/--output, --summary` | 离线分析。省略协议时按报文输出，选择协议时按消息输出。CSV、显示过滤和指定流分析尚未开放 |
 | `packetscope stream` | `--input, --flow-id, --direction, --format(raw/ascii/annotated/json)` | Follow TCP Stream：raw 双向字节+方向标注+缺失/重传注记 |
 | `packetscope decode` | `--input, --packet-id, --protocol, --format(text/json)` | 单包/单消息深解析（含字段树+偏移） |
 | `packetscope validate` | `--schema` | PSL 静态校验，错误带行列/offset |
 | `packetscope protocols` | `--paths` | 已注册协议/Schema 列表（名称/版本/端口/来源） |
 | `packetscope replay` | `--input, --speed(realtime/Nx/step), --window` | 按捕获时序回放（驱动 pipeline 复用；GUI 可视化选项在 P7） |
 
-CLI 输出全部结构化（JSON/CSV 可 `jq`/pandas 消费）；错误统计与失败详情（`--stats`）满足自动化断言。
+**P5.1 离线输出契约**　`analyze` 的 JSON Lines 数据与 stderr 诊断分离。消息的 `error.offset` 相对消息起点，`stream_offset` 相对该方向的 TCP 流起点，UDP 的流号和方向为空。字段错误递归汇总为 `partial`，完整解析失败为 `failed`。在 `--summary` 写出的 [RunSummary](../crates/packet-core/src/outcome.rs) 中，`stream_issues` 记录异常代码、阶段、方向和流偏移。区间为左闭右开，`resume_at` 表示已知的恢复边界，残帧总长未知时省略 `expected`。
+
+分析正常返回 0，数据异常或完全未匹配指定传输层返回 2，执行失败返回 1。`validate` 对无效 PSL 返回 2。自定义分帧声明可以通过静态校验，执行分析或采集前必须能创建对应 Framer。结果和摘要文件均在目标目录内写入临时文件并刷新，随后逐个原子替换。两个文件之间没有跨文件事务，stdout 已写出的字节也无法撤回。
 
 ## 12. GUI 设计（packet-gui，egui/eframe 0.38）
 

@@ -23,17 +23,32 @@ use crate::schema::{
 
 /// 解析入口：PSL 源码 → Schema IR。
 pub fn parse(src: &str) -> Result<ProtocolSchema, DslError> {
+    parse_impl(src, false)
+}
+
+/// 同时完成语义校验，错误位置指向字段声明。
+pub fn parse_validated(src: &str) -> Result<ProtocolSchema, DslError> {
+    parse_impl(src, true)
+}
+
+fn parse_impl(src: &str, validate: bool) -> Result<ProtocolSchema, DslError> {
     let toks = crate::lexer::lex(src)?;
     let mut p = Parser {
         toks,
         pos: 0,
         inline_structs: Vec::new(),
+        locations: validate.then(Default::default),
     };
-    p.parse_protocol()
+    let schema = p.parse_protocol()?;
+    if let Some(locations) = p.locations {
+        crate::validate::validate_with_locations(&schema, &locations)?;
+    }
+    Ok(schema)
 }
 
 /// 解析器状态。
 struct Parser {
+    locations: Option<crate::validate::Locations>,
     toks: Vec<SpannedTok>,
     pos: usize,
     /// 内联对象提升的 struct 缓冲（parse_protocol 收尾合入 schema.structs）。
@@ -245,7 +260,7 @@ impl Parser {
                 Tok::Ident(ref kw) if kw == "header" => {
                     self.advance();
                     self.expect(&Tok::LBrace, "'{'")?;
-                    let fields = self.parse_fields_until_rbrace()?;
+                    let fields = self.parse_fields_until_rbrace("header")?;
                     header_fields = Some(fields);
                 }
                 Tok::Ident(ref kw) if kw == "dispatch" => {
@@ -257,7 +272,7 @@ impl Parser {
                     self.advance();
                     let (mname, _, _) = self.expect_ident()?;
                     self.expect(&Tok::LBrace, "'{'")?;
-                    let fields = self.parse_fields_until_rbrace()?;
+                    let fields = self.parse_fields_until_rbrace(&mname)?;
                     if schema.variants.contains_key(&mname) {
                         return Err(DslError::Validation {
                             message: format!("message 重复定义: {mname}"),
@@ -273,7 +288,7 @@ impl Parser {
                     self.advance();
                     let (sname, _, _) = self.expect_ident()?;
                     self.expect(&Tok::LBrace, "'{'")?;
-                    let fields = self.parse_fields_until_rbrace()?;
+                    let fields = self.parse_fields_until_rbrace(&sname)?;
                     if schema.structs.contains_key(&sname) {
                         return Err(DslError::Validation {
                             message: format!("struct 重复定义: {sname}"),
@@ -585,7 +600,7 @@ impl Parser {
                 Ok((
                     FramingSpec::HeaderCalc {
                         header_len,
-                        expr: int_expr_to_len_expr(body),
+                        expr: int_expr_to_len_expr(body)?,
                         max_len,
                     },
                     None,
@@ -650,10 +665,15 @@ impl Parser {
 
     // ── 字段块 ──────────────────────────────────────────────────────
 
-    fn parse_fields_until_rbrace(&mut self) -> Result<Vec<FieldDef>, DslError> {
+    fn parse_fields_until_rbrace(&mut self, label: &str) -> Result<Vec<FieldDef>, DslError> {
         let mut out = Vec::new();
         while !matches!(self.peek(), Tok::RBrace | Tok::Eof) {
-            out.push(self.parse_field()?);
+            let pos = self.here();
+            let field = self.parse_field()?;
+            if let Some(locations) = &mut self.locations {
+                locations.insert((label.to_owned(), out.len()), pos);
+            }
+            out.push(field);
         }
         self.expect(&Tok::RBrace, "'}'")?;
         Ok(out)
@@ -760,7 +780,7 @@ impl Parser {
                 let has_block = matches!(self.peek(), Tok::LBrace);
                 let elem_kind = if has_block {
                     self.advance();
-                    let fields = self.parse_fields_until_rbrace()?;
+                    let fields = self.parse_fields_until_rbrace(&format!("{name}Item"))?;
                     let struct_name = format!("{name}Item");
                     self.inline_structs.push(StructDef {
                         name: struct_name.clone(),
@@ -877,7 +897,7 @@ impl Parser {
                 if matches!(self.peek(), Tok::LBrace) {
                     // 内联对象：自动提升 struct
                     self.advance();
-                    let fields = self.parse_fields_until_rbrace()?;
+                    let fields = self.parse_fields_until_rbrace(&format!("{name}Inline"))?;
                     let struct_name = format!("{name}Inline");
                     self.inline_structs.push(StructDef {
                         name: struct_name.clone(),
@@ -1103,12 +1123,27 @@ impl Parser {
     fn parse_len_source(&mut self) -> Result<LenSource, DslError> {
         let (line, col) = self.here();
         match self.advance().tok {
-            Tok::Num(n) => Ok(LenSource::Const(n as u32)),
-            Tok::Ident(ref s) if is_int_type(s) => Ok(LenSource::Prefix {
-                width: int_type_of(s).into_prefix(),
-                endian: Endian::Big, // 占位：解释期按协议默认字节序执行
-            }),
-            Tok::Ident(s) => Ok(LenSource::Field(s.to_string())),
+            Tok::Num(n) => u32::try_from(n)
+                .map(LenSource::Const)
+                .map_err(|_| DslError::Parse {
+                    line,
+                    col,
+                    message: "长度常量超出 u32 范围".into(),
+                }),
+            Tok::Ident(ref s) if matches!(s.as_str(), "u8" | "u16" | "u32" | "u64") => {
+                Ok(LenSource::Prefix {
+                    width: int_type_of(s).into_prefix(),
+                    endian: Endian::Big, // 占位：解释期按协议默认字节序执行
+                })
+            }
+            Tok::Ident(s) => {
+                let mut path = s.to_string();
+                while self.eat(&Tok::Dot) {
+                    path.push('.');
+                    path.push_str(&self.expect_ident()?.0);
+                }
+                Ok(LenSource::Field(path))
+            }
             other => Err(DslError::Parse {
                 line,
                 col,
@@ -1259,17 +1294,22 @@ impl Default for FieldAttrs {
 }
 
 /// `IntExpr` → `packet_framing::LenExpr`（framing 层的求值表达式）。
-fn int_expr_to_len_expr(e: IntExpr) -> packet_framing::LenExpr {
-    match e {
-        IntExpr::Const(n) => packet_framing::LenExpr::Const(n),
-        IntExpr::Field(name) => packet_framing::LenExpr::Field(name),
-        IntExpr::Remaining => packet_framing::LenExpr::Const(0), // framing 层无 remaining 语义
-        IntExpr::Add(a, b) => packet_framing::LenExpr::Add(
-            Box::new(int_expr_to_len_expr(*a)),
-            Box::new(int_expr_to_len_expr(*b)),
+fn int_expr_to_len_expr(e: IntExpr) -> Result<packet_framing::LenExpr, DslError> {
+    use packet_framing::LenExpr;
+    Ok(match e {
+        IntExpr::Const(n) => LenExpr::Const(n),
+        IntExpr::Field(name) => LenExpr::Field(name),
+        IntExpr::Remaining => {
+            return Err(DslError::Validation {
+                message: "header_calc 不允许引用 remaining".into(),
+            });
+        }
+        IntExpr::Add(a, b) => LenExpr::Add(
+            Box::new(int_expr_to_len_expr(*a)?),
+            Box::new(int_expr_to_len_expr(*b)?),
         ),
-        IntExpr::Mul(a, k) => packet_framing::LenExpr::Mul(Box::new(int_expr_to_len_expr(*a)), k),
-    }
+        IntExpr::Mul(a, k) => LenExpr::Mul(Box::new(int_expr_to_len_expr(*a)?), k),
+    })
 }
 
 /// 是否为整数类型名。

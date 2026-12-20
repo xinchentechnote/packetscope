@@ -1,7 +1,7 @@
 //! FlowEngine：流生命周期编排（FlowTable + 每流双方向重组缓冲）。
 //!
 //! 职责（docs/architecture.md §3.3 / §6.1）：
-//! - 四元组查表 / 建流；SYN 复用检测（同 key 活跃流遇新 SYN → 旧流
+//! - 四元组查表 / 建流；SYN 复用检测（同向同 ISN 重传保留原流，新 SYN → 旧流
 //!   `Closed{Reuse}`，新流接替）；
 //! - 方向判定（`TcpFlow::direction_of`，锚定首个观察端点）；
 //! - 把 TCP 层事件（SYN/数据/FIN/RST）喂给对应方向的
@@ -44,6 +44,19 @@ pub enum FlowEvent {
         pkt: packet_model::PacketId,
         stream_offset: u64,
     },
+    /// 已确认丢失的区间。必须在缺口后的 StreamData 之前到达。
+    Gap {
+        flow_id: FlowId,
+        direction: Direction,
+        from: u64,
+        to: u64,
+    },
+    Overflow {
+        flow_id: FlowId,
+        direction: Direction,
+        stream_offset: u64,
+        dropped_bytes: u64,
+    },
     /// 流关闭（终态快照一并上交；快照含双向 integrity 与统计）。
     Closed { flow: Box<TcpFlow> },
     /// 流级异常。
@@ -62,7 +75,7 @@ struct FlowBuffers {
 pub struct FlowEngine {
     table: FlowTable,
     buffers: rustc_hash::FxHashMap<FlowId, FlowBuffers>,
-    /// 空闲清扫索引：`(last_seen 微秒, flow_id)`。
+    /// 空闲清扫索引：`(last_seen 纳秒, flow_id)`。
     idle_index: BTreeSet<(u64, FlowId)>,
     reassembly_cfg: ReassemblyConfig,
     /// flow 空闲关闭阈值。
@@ -105,17 +118,18 @@ impl FlowEngine {
         let mut events = Vec::new();
         self.expire_idle(pkt.timestamp, &mut events);
 
-        // SYN（无 ACK）+ 同 key 活跃流 → 复用：关闭旧流，新流接替
-        if tcp.flags.is_syn() {
-            let key = FlowKey::new(src, dst);
-            if let Some(existing) = self.table.get(&key) {
-                let existing_id = existing.id;
-                let closed = self.close_flow(existing_id, CloseReason::Reuse, &mut events);
-                let _ = closed;
+        let key = FlowKey::new(src, dst);
+        // 相同发起端与 ISN 的握手重传保留原流；SYN+ACK 不触发复用。
+        if tcp.flags.is_syn()
+            && let Some(existing) = self.table.get(&key)
+        {
+            let repeated = existing.initiator == src
+                && existing.stream(Direction::ClientToServer).isn == Some(tcp.seq);
+            if !repeated {
+                self.close_flow(existing.id, CloseReason::Reuse, &mut events);
             }
         }
 
-        let key = FlowKey::new(src, dst);
         let flow = match self.table.get_or_create(&key, &src, pkt.timestamp) {
             Ok(f) => f,
             Err(FlowError::TableFull { .. }) => {
@@ -128,91 +142,69 @@ impl FlowEngine {
             return events; // src 不在 key 中（不可达；防御）
         };
 
-        // 首次见到的流：建 buffer，记 SYN→Handshaking
-        if !self.buffers.contains_key(&flow_id) {
-            self.buffers.insert(
-                flow_id,
-                FlowBuffers {
-                    buffers: [
-                        TcpStreamBuffer::new(self.reassembly_cfg.clone()),
-                        TcpStreamBuffer::new(self.reassembly_cfg.clone()),
-                    ],
-                },
-            );
+        let buffers = self.buffers.entry(flow_id).or_insert_with(|| {
             flow.state = packet_model::TcpFlowState::Handshaking;
-        }
-
-        // SYN 处理：记录 ISN（anchor = ISN+1）；TFO 数据注记
-        if tcp.flags.is_syn() {
-            let buffer_events = self.with_buffer(flow_id, direction, |buf| {
-                buf.on_syn(tcp.seq);
-                Vec::new()
-            });
-            let _ = buffer_events;
-            if !tcp.payload.is_empty() {
-                events.push(FlowEvent::Anomaly {
-                    flow_id,
-                    anomaly: packet_model::FlowAnomaly::SynWithData { direction },
-                });
-                // 数据不进流（限制声明 §3）
+            FlowBuffers {
+                buffers: std::array::from_fn(|_| TcpStreamBuffer::new(self.reassembly_cfg.clone())),
             }
-        }
+        });
+        let buf = &mut buffers.buffers[direction.as_index()];
 
-        // 数据段
-        if !tcp.payload.is_empty() {
-            let buffer_events = self.with_buffer(flow_id, direction, |buf| {
-                buf.on_segment(tcp.seq, tcp.payload.clone(), pkt.id, pkt.timestamp)
-            });
-            push_reassembly_events(&mut events, flow_id, direction, buffer_events);
-            // 有数据即 Established（或 Midstream：无 SYN 锚定）
-            let Some(flow) = self.table.get_mut(&key) else {
-                return events;
-            };
-            if flow.state == packet_model::TcpFlowState::Handshaking
-                || flow.state == packet_model::TcpFlowState::Midstream
-            {
-                if flow.streams[direction.as_index()].delivered_bytes == 0
-                    && self.buffers[&flow_id].buffers[direction.as_index()]
-                        .isn()
-                        .is_none()
+        // 双向分别以 SYN 或 SYN+ACK 建立锚点。TFO 数据按限制 L3 跳过。
+        if tcp.flags.syn {
+            buf.on_syn(tcp.seq);
+            flow.stream_mut(direction).isn = buf.isn();
+            if !tcp.payload.is_empty() {
+                let anomaly = packet_model::FlowAnomaly::SynWithData { direction };
+                flow.push_anomaly(anomaly.clone());
+                events.push(FlowEvent::Anomaly { flow_id, anomaly });
+            }
+        } else if !tcp.payload.is_empty() {
+            let buffer_events = buf.on_segment(tcp.seq, tcp.payload.clone(), pkt.id, pkt.timestamp);
+            for event in &buffer_events {
+                if let ReassemblyEvent::SegmentFlag {
+                    kind: SegmentFlagKind::OverlapMismatch,
+                    stream_offset,
+                    ..
+                } = event
                 {
-                    flow.state = packet_model::TcpFlowState::Midstream;
-                } else {
-                    flow.state = packet_model::TcpFlowState::Established;
+                    flow.push_anomaly(packet_model::FlowAnomaly::OverlapMismatch {
+                        direction,
+                        stream_offset: *stream_offset,
+                    });
                 }
             }
+            push_reassembly_events(&mut events, flow_id, direction, buffer_events);
+            if matches!(
+                flow.state,
+                packet_model::TcpFlowState::Handshaking | packet_model::TcpFlowState::Midstream
+            ) {
+                flow.state = if buf.isn().is_none() {
+                    packet_model::TcpFlowState::Midstream
+                } else {
+                    packet_model::TcpFlowState::Established
+                };
+            }
         }
 
-        // FIN
         if tcp.flags.fin {
             let fin_seq = tcp
                 .seq
                 .wrapping_add(tcp.payload.len() as u32)
-                .wrapping_add(1);
-            let buffer_events = self.with_buffer(flow_id, direction, |buf| {
-                buf.on_fin(fin_seq.wrapping_sub(1))
-            });
-            push_reassembly_events(&mut events, flow_id, direction, buffer_events);
-            if let Some(flow) = self.table.get_mut(&key)
-                && flow.state != packet_model::TcpFlowState::Closed(CloseReason::Rst)
-            {
-                flow.state = packet_model::TcpFlowState::FinWait;
-            }
+                .wrapping_add(u32::from(tcp.flags.syn));
+            push_reassembly_events(&mut events, flow_id, direction, buf.on_fin(fin_seq));
+            flow.state = packet_model::TcpFlowState::FinWait;
         }
 
-        // RST
+        // 每条流只保留最新一项，较早时间戳的迟到包不能缩短空闲期限。
+        self.idle_index
+            .remove(&(flow.last_seen.as_nanos(), flow_id));
+        flow.last_seen = flow.last_seen.max(pkt.timestamp);
         if tcp.flags.rst {
-            let closed = self.close_flow(flow_id, CloseReason::Rst, &mut events);
-            let _ = closed;
-            return events;
+            self.close_flow(flow_id, CloseReason::Rst, &mut events);
+        } else {
+            self.idle_index.insert((flow.last_seen.as_nanos(), flow_id));
         }
-
-        // last_seen 更新 + 空闲索引
-        let Some(flow) = self.table.get_mut(&key) else {
-            return events;
-        };
-        flow.last_seen = pkt.timestamp;
-        self.idle_index.insert((pkt.timestamp.as_nanos(), flow_id));
         events
     }
 
@@ -246,54 +238,33 @@ impl FlowEngine {
         let Some(mut buffers) = self.buffers.remove(&id) else {
             return false;
         };
-        // 先清 idle 索引（任意 last_seen 都可能存在）
-        let keys: Vec<(u64, FlowId)> = self
-            .idle_index
-            .iter()
-            .filter(|(_, fid)| *fid == id)
-            .copied()
-            .collect();
-        for k in keys {
-            self.idle_index.remove(&k);
-        }
+        let Some(key) = self.table.get_by_id(id).map(|f| f.key) else {
+            return false;
+        };
+        let Some(mut flow) = self.table.remove(&key) else {
+            return false;
+        };
+        self.idle_index.remove(&(flow.last_seen.as_nanos(), id));
 
-        // 清算（若尚未关闭）
         for dir in [Direction::ClientToServer, Direction::ServerToClient] {
-            let evs = buffers.buffers[dir.as_index()].on_idle_timeout();
+            let buf = &mut buffers.buffers[dir.as_index()];
+            let evs = if reason == CloseReason::Rst {
+                buf.on_rst()
+            } else {
+                buf.on_idle_timeout()
+            };
             push_reassembly_events(events, id, dir, evs);
+            let stream = flow.stream_mut(dir);
+            stream.isn = buf.isn();
+            stream.delivered_bytes = buf.delivered_bytes();
+            stream.stats = *buf.stats();
+            stream.integrity = buf.integrity().clone();
         }
-
-        // 终态同步
-        let key = self.table.get_by_id(id).map(|f| f.key);
-        let Some(key) = key else { return false };
-        if let Some(flow) = self.table.get_mut(&key) {
-            for dir in [Direction::ClientToServer, Direction::ServerToClient] {
-                let buf = &buffers.buffers[dir.as_index()];
-                let stream = flow.stream_mut(dir);
-                stream.isn = buf.isn();
-                stream.delivered_bytes = buf.delivered_bytes();
-                stream.stats = *buf.stats();
-                stream.integrity = buf.integrity().clone();
-            }
-            flow.state = packet_model::TcpFlowState::Closed(reason);
-            let snapshot = flow.clone();
-            events.push(FlowEvent::Closed {
-                flow: Box::new(snapshot),
-            });
-        }
-        self.table.remove(&key);
+        flow.state = packet_model::TcpFlowState::Closed(reason);
+        events.push(FlowEvent::Closed {
+            flow: Box::new(flow),
+        });
         true
-    }
-
-    /// 对指定流方向执行 buffer 操作。
-    fn with_buffer<F>(&mut self, id: FlowId, dir: Direction, f: F) -> Vec<ReassemblyEvent>
-    where
-        F: FnOnce(&mut TcpStreamBuffer) -> Vec<ReassemblyEvent>,
-    {
-        match self.buffers.get_mut(&id) {
-            Some(fb) => f(&mut fb.buffers[dir.as_index()]),
-            None => Vec::new(),
-        }
     }
 }
 
@@ -320,21 +291,36 @@ fn push_reassembly_events(
                 first_pkt: packets.first,
                 last_pkt: packets.last,
             }),
-            ReassemblyEvent::SegmentFlag { kind, pkt } => {
+            ReassemblyEvent::SegmentFlag {
+                kind,
+                pkt,
+                stream_offset,
+            } => {
                 out.push(FlowEvent::SegmentFlag {
                     flow_id,
                     direction,
                     kind,
                     pkt,
-                    stream_offset: 0, // 段级标志的精确偏移由 pkt 反查；P6 GUI 增强
+                    stream_offset,
                 });
             }
-            ReassemblyEvent::GapOpened { .. } | ReassemblyEvent::GapAbandoned { .. } => {
-                // gap 信息由 Closed 快照的 integrity 表达；中间事件 P6 消费
-            }
-            ReassemblyEvent::BufferOverflow { .. } => {
-                // 快照 integrity 变为 Overflowed（buffer 内部已记）
-            }
+            // 未确认的缺口仍可能被补齐，严格模式只转发最终缺口。
+            ReassemblyEvent::GapOpened { .. } => {}
+            ReassemblyEvent::GapAbandoned { from, to } => out.push(FlowEvent::Gap {
+                flow_id,
+                direction,
+                from,
+                to,
+            }),
+            ReassemblyEvent::BufferOverflow {
+                stream_offset,
+                dropped_bytes,
+            } => out.push(FlowEvent::Overflow {
+                flow_id,
+                direction,
+                stream_offset,
+                dropped_bytes,
+            }),
             ReassemblyEvent::StreamClosed { .. } => {
                 // 关闭由 close_flow 统一处理（快照事件）
             }

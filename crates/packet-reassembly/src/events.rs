@@ -26,13 +26,18 @@ pub enum ReassemblyEvent {
     SegmentFlag {
         kind: SegmentFlagKind,
         pkt: PacketId,
+        /// 首个冲突字节或重传段起点在流内的偏移。
+        stream_offset: u64,
     },
-    /// 打开 gap：`from`（不含）到 `to`（含）之间的序列号区间数据缺失。
+    /// 打开 gap：流偏移区间 [from, to) 数据缺失。
     GapOpened { from: u64, to: u64 },
     /// gap 等待超时被放弃，后续 pending 数据将按序交付。
     GapAbandoned { from: u64, to: u64 },
     /// 乱序缓冲超过 `pending_limit_bytes`，丢弃了数据。
-    BufferOverflow { dropped_bytes: u64 },
+    BufferOverflow {
+        stream_offset: u64,
+        dropped_bytes: u64,
+    },
     /// 单方向流关闭（FIN / RST / 超时等）。
     StreamClosed {
         reason: CloseReason,
@@ -47,7 +52,7 @@ pub enum SegmentFlagKind {
     Retransmit,
     /// 乱序到达（gap 后补入 pending）。
     OutOfOrder,
-    /// 重叠段与已交付数据字节不一致（first-wins，冲突以事件暴露）。
+    /// 重叠段与乱序缓存数据字节不一致（first-wins，冲突以事件暴露）。
     OverlapMismatch,
     /// 零长度 segment（纯 ACK 等）。
     ZeroLength,

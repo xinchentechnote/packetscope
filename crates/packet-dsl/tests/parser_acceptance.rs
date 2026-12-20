@@ -205,3 +205,63 @@ protocol T v0.1.0 {
     let err = parse(src).unwrap_err();
     assert!(err.to_string().contains("bogus"), "错误指明未知属性名");
 }
+
+#[test]
+fn references_are_scoped_and_integer_typed() {
+    for (fields, reference) in [
+        ("string x : len(size);", "size"),
+        ("f32 rate; repeat u8 xs : count(rate);", "rate"),
+        (
+            "u8 flag; u8 x : when(flag == 0 || missing == 2);",
+            "missing",
+        ),
+        (
+            "bits u8 flags { bit[8] value; } u8 x : when(flags.missing == 0);",
+            "flags.missing",
+        ),
+        ("repeat u8 xs : count(n); u8 n;", "n"),
+    ] {
+        let src = format!(
+            "protocol T v1.0.0 {{ transport tcp; framing fixed {{ len 16; }} struct Other {{u8 size;}} message M {{\n{fields}\n}} }}"
+        );
+        let error = packet_dsl::parse_validated(&src).unwrap_err().to_string();
+        assert!(
+            error.contains("2:") && error.contains("M.") && error.contains(reference),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn struct_graph_accepts_shared_nodes_and_rejects_recursion() {
+    for (defs, ok) in [
+        ("struct A { u8 n; } struct B { A first; A second; }", true),
+        ("struct A { B next; } struct B { A prev; }", false),
+        ("struct B { repeat B items : count(2); }", false),
+    ] {
+        let src = format!(
+            "protocol T v1.0.0 {{ transport tcp; framing fixed {{ len 8; }} {defs} message M {{ B obj; }} }}"
+        );
+        let result = packet_dsl::parse_validated(&src);
+        if ok {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().to_string().contains("递归"));
+        }
+    }
+}
+
+#[test]
+fn header_calc_rejects_dynamic_or_inconsistent_layout() {
+    for fields in [
+        "u8 n;",
+        "u8 n; u8 ext : when(n == 1);",
+        "u8 n; string s : len(n);",
+        "f32 n;",
+    ] {
+        let src = format!(
+            "protocol T v1.0.0 {{ transport tcp; framing header_calc {{header_len 2; total = n + 2;}} header {{ {fields} }} message M {{ u8 x; }} }}"
+        );
+        assert!(packet_dsl::parse_validated(&src).is_err());
+    }
+}

@@ -15,7 +15,7 @@ use bytes::Bytes;
 use packet_model::{Endian, PacketSpan};
 
 use crate::assembler::StreamAssembler;
-use crate::framer::{FramedMessage, GapSpan, MessageFramer, ResyncAction};
+use crate::framer::{FramedMessage, GapSpan, IncompleteFrame, MessageFramer, ResyncAction};
 use crate::spec::{FramingError, FramingSpec, LenExpr, LenWidth};
 
 /// 逐字节重同步的扫描上限（防 CPU 放大）。
@@ -107,18 +107,20 @@ impl LengthPrefixFramer {
 
 impl MessageFramer for LengthPrefixFramer {
     fn on_data(&mut self, data: &Bytes, at: u64, span: PacketSpan, out: &mut Vec<FramedMessage>) {
-        let _ok = self.asm.push(at, data, span);
+        if !self.asm.push(at, data, span) {
+            return;
+        }
         loop {
-            let buf = self.asm.buffered().to_vec();
-            match self.next_frame_len(&buf) {
+            let buf = self.asm.buffered();
+            match self.next_frame_len(buf) {
                 None => break, // 前缀未齐
                 Some(Err(())) => {
                     // 畸形前缀：丢 1 字节重同步（扫描上限防 CPU 放大）
                     if buf.len() > RESYNC_SCAN_LIMIT {
-                        self.asm.reset();
+                        self.asm.discard(buf.len());
                         break;
                     }
-                    self.asm.drop_front(1);
+                    self.asm.discard(1);
                 }
                 Some(Ok(total)) => {
                     if buf.len() < total {
@@ -135,15 +137,36 @@ impl MessageFramer for LengthPrefixFramer {
         }
     }
 
-    fn on_gap(&mut self, _gap: GapSpan, abandoned: bool) -> ResyncAction {
-        if abandoned {
-            // 洞已放弃：丢弃缓冲（下游流偏移由 assembler 的 next_offset 保证）
-            self.asm.reset();
-            ResyncAction::SkipTo {
-                at: self.asm.base_offset(),
-            }
+    fn incomplete(&self) -> Option<IncompleteFrame> {
+        self.asm.incomplete(
+            self.next_frame_len(self.asm.buffered())
+                .and_then(Result::ok),
+        )
+    }
+
+    fn finish(&mut self) -> Option<IncompleteFrame> {
+        let tail = self.incomplete();
+        self.asm.reset();
+        tail
+    }
+
+    fn take_discarded(&mut self) -> usize {
+        self.asm.take_discarded()
+    }
+
+    fn on_gap(&mut self, gap: GapSpan, abandoned: bool) -> ResyncAction {
+        if !abandoned {
+            return ResyncAction::Wait;
+        }
+        let boundary = self
+            .incomplete()
+            .and_then(|frame| frame.stream_offset.checked_add(frame.expected? as u64));
+        if let Some(at) = boundary.filter(|&at| at >= gap.to) {
+            self.asm.reset_at(at);
+            ResyncAction::SkipTo { at }
         } else {
-            ResyncAction::Wait
+            self.asm.reset_at(gap.to);
+            ResyncAction::Stop
         }
     }
 }
@@ -158,7 +181,7 @@ impl FixedFramer {
     pub fn new(len: u32) -> Self {
         Self {
             asm: StreamAssembler::new(len.max(1)),
-            len,
+            len: len.max(1),
         }
     }
 
@@ -182,15 +205,28 @@ impl MessageFramer for FixedFramer {
         }
     }
 
-    fn on_gap(&mut self, _gap: GapSpan, abandoned: bool) -> ResyncAction {
-        if abandoned {
-            self.asm.reset();
-            ResyncAction::SkipTo {
-                at: self.asm.base_offset(),
-            }
-        } else {
-            ResyncAction::Wait
+    fn incomplete(&self) -> Option<IncompleteFrame> {
+        self.asm.incomplete(Some(self.len as usize))
+    }
+
+    fn finish(&mut self) -> Option<IncompleteFrame> {
+        let tail = self.incomplete();
+        self.asm.reset();
+        tail
+    }
+
+    fn take_discarded(&mut self) -> usize {
+        self.asm.take_discarded()
+    }
+
+    fn on_gap(&mut self, gap: GapSpan, abandoned: bool) -> ResyncAction {
+        if !abandoned {
+            return ResyncAction::Wait;
         }
+        let width = u64::from(self.len);
+        let at = gap.to.div_ceil(width).saturating_mul(width);
+        self.asm.reset_at(at);
+        ResyncAction::SkipTo { at }
     }
 }
 
@@ -200,6 +236,7 @@ pub struct DelimiterFramer {
     pattern: Bytes,
     keep: bool,
     scanned_from: usize,
+    recovering: bool,
 }
 
 impl DelimiterFramer {
@@ -209,6 +246,7 @@ impl DelimiterFramer {
             pattern,
             keep,
             scanned_from: 0,
+            recovering: false,
         }
     }
 
@@ -236,6 +274,12 @@ impl MessageFramer for DelimiterFramer {
             let buf = self.asm.buffered();
             match self.find_pattern(buf) {
                 Some(pos) => {
+                    if self.recovering || pos > self.asm.max_frame_len as usize {
+                        self.asm.discard(pos + self.pattern.len());
+                        self.scanned_from = 0;
+                        self.recovering = false;
+                        continue;
+                    }
                     let frame_end = if self.keep {
                         pos + self.pattern.len()
                     } else {
@@ -259,7 +303,8 @@ impl MessageFramer for DelimiterFramer {
                         .saturating_sub(self.pattern.len().saturating_sub(1));
                     if buf.len() > self.asm.max_frame_len as usize {
                         // 超长无定界：全部丢弃重同步
-                        self.asm.reset();
+                        self.asm.discard(buf.len());
+                        self.recovering = true;
                         self.scanned_from = 0;
                     }
                     break;
@@ -268,15 +313,31 @@ impl MessageFramer for DelimiterFramer {
         }
     }
 
-    fn on_gap(&mut self, _gap: GapSpan, abandoned: bool) -> ResyncAction {
-        if abandoned {
-            self.asm.reset();
-            self.scanned_from = 0;
-            ResyncAction::SkipTo {
-                at: self.asm.base_offset(),
-            }
-        } else {
-            ResyncAction::Wait
+    fn incomplete(&self) -> Option<IncompleteFrame> {
+        self.asm.incomplete(None)
+    }
+
+    fn finish(&mut self) -> Option<IncompleteFrame> {
+        let tail = self.incomplete();
+        self.asm.reset();
+        self.scanned_from = 0;
+        self.recovering = false;
+        tail
+    }
+
+    fn take_discarded(&mut self) -> usize {
+        self.asm.take_discarded()
+    }
+
+    fn on_gap(&mut self, gap: GapSpan, abandoned: bool) -> ResyncAction {
+        if !abandoned {
+            return ResyncAction::Wait;
+        }
+        self.asm.reset_at(gap.to);
+        self.scanned_from = 0;
+        self.recovering = true;
+        ResyncAction::ResyncScan {
+            max_bytes: self.asm.max_frame_len as u64,
         }
     }
 }
@@ -357,20 +418,23 @@ impl MessageFramer for HeaderCalcFramer {
             return;
         }
         loop {
-            let buf = self.asm.buffered().to_vec();
+            let buf = self.asm.buffered();
             if buf.len() < self.header_len as usize {
                 break;
             }
-            let Some(total) = self.eval(&self.expr, &buf) else {
+            let Some(total) = self.eval(&self.expr, buf) else {
                 break;
             };
-            if total < u64::from(self.header_len) || total > u64::from(self.asm.max_frame_len) {
+            if total == 0
+                || total < u64::from(self.header_len)
+                || total > u64::from(self.asm.max_frame_len)
+            {
                 // 畸形：丢 1 字节重同步
                 if buf.len() > RESYNC_SCAN_LIMIT {
-                    self.asm.reset();
+                    self.asm.discard(buf.len());
                     break;
                 }
-                self.asm.drop_front(1);
+                self.asm.discard(1);
                 continue;
             }
             let total = total as usize;
@@ -386,14 +450,39 @@ impl MessageFramer for HeaderCalcFramer {
         }
     }
 
-    fn on_gap(&mut self, _gap: GapSpan, abandoned: bool) -> ResyncAction {
-        if abandoned {
-            self.asm.reset();
-            ResyncAction::SkipTo {
-                at: self.asm.base_offset(),
-            }
+    fn incomplete(&self) -> Option<IncompleteFrame> {
+        self.asm.incomplete(
+            self.eval(&self.expr, self.asm.buffered())
+                .filter(|&n| {
+                    n >= u64::from(self.header_len) && n <= u64::from(self.asm.max_frame_len)
+                })
+                .and_then(|n| usize::try_from(n).ok()),
+        )
+    }
+
+    fn finish(&mut self) -> Option<IncompleteFrame> {
+        let tail = self.incomplete();
+        self.asm.reset();
+        tail
+    }
+
+    fn take_discarded(&mut self) -> usize {
+        self.asm.take_discarded()
+    }
+
+    fn on_gap(&mut self, gap: GapSpan, abandoned: bool) -> ResyncAction {
+        if !abandoned {
+            return ResyncAction::Wait;
+        }
+        let boundary = self
+            .incomplete()
+            .and_then(|frame| frame.stream_offset.checked_add(frame.expected? as u64));
+        if let Some(at) = boundary.filter(|&at| at >= gap.to) {
+            self.asm.reset_at(at);
+            ResyncAction::SkipTo { at }
         } else {
-            ResyncAction::Wait
+            self.asm.reset_at(gap.to);
+            ResyncAction::Stop
         }
     }
 }

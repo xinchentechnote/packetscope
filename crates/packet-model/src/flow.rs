@@ -102,7 +102,7 @@ pub enum StreamIntegrity {
 pub enum FlowAnomaly {
     /// 抓包从连接中途开始，无 ISN 基准。
     MidpointCapture { direction: Direction },
-    /// 重叠段与已交付数据字节不一致（first-wins，冲突以事件暴露）。
+    /// 重叠段与乱序缓存数据字节不一致（first-wins，冲突以事件暴露）。
     OverlapMismatch {
         direction: Direction,
         stream_offset: u64,
@@ -133,7 +133,7 @@ pub struct TcpStream {
     pub direction: Direction,
     /// 初始序列号（ISN）。仅当见到 SYN 才有值；midpoint 捕获为 `None`。
     pub isn: Option<u32>,
-    /// 已连续交付的字节数 = 后续报文的 `stream_offset` 基准。
+    /// 已交付的字节数，不包含缺口，不能用作流偏移。
     pub delivered_bytes: u64,
     /// 重组统计。
     pub stats: StreamStats,

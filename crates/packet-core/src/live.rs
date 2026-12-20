@@ -139,13 +139,17 @@ pub fn run_live(
 
     // ── analysis 线程 ───────────────────────────────────────────────
     let counters_analysis = counters.clone();
+    let stop_analysis = stop.clone();
     let analysis_handle = std::thread::Builder::new()
         .name("packetscope-analysis".into())
         .spawn(move || {
             loop {
                 match rx.recv() {
                     Ok(ChannelItem::Packet(pkt)) => {
-                        engine.ingest_packet(&pkt);
+                        if let Err(e) = engine.ingest_packet(&pkt) {
+                            stop_analysis.store(true, Ordering::Relaxed);
+                            return Err(e);
+                        }
                         counters_analysis
                             .processed
                             .store(engine.session().packet_count() as u64, Ordering::Relaxed);
@@ -164,6 +168,7 @@ pub fn run_live(
                     Err(_) => break, // capture 线程退出且通道关闭
                 }
             }
+            engine.finish()?;
             let _ = queue_dropped;
             Ok(engine)
         })

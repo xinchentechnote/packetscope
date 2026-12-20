@@ -34,6 +34,7 @@ trait 接口、CLI/GUI 骨架、CI。阶段计划见架构文档 §16，权威�
 | P3 | TCP Flow 与流重组（CLI：stream） | ✅ |
 | P4 | DSL Framing 与字段解析引擎（CLI：validate / protocols / analyze --protocol） | ✅ |
 | P5 | 实时抓包（CLI：capture，Ctrl-C/落盘/实时解析） | ✅ |
+| P5.1 | 可信离线分析（流缺口、消息诊断、PSL 校验、结果文件） | ✅ |
 | P6 | 协议分析平台（PacketDSL 导入 / 导出 / 回归 / 插件 / replay） | ⬜ |
 | P7 | GUI 完整桌面端（基于冻结内核一次交付） | ⬜ |
 
@@ -50,6 +51,10 @@ cargo run -p packet-cli -- interfaces
 cargo run -p packet-cli -- analyze --input capture.pcap
 cargo run -p packet-cli -- analyze --input capture.pcapng --format json
 
+# 协议分析，结果和诊断分别写入文件
+cargo run -p packet-cli -- analyze -i capture.pcap -p protocols/examples/chat.psl \
+  --format json -o messages.jsonl --summary summary.json
+
 # 单包深解析（Phase 2）：层树 + 三栏 Hex
 cargo run -p packet-cli -- decode --input capture.pcap --packet-id 3
 
@@ -62,6 +67,18 @@ cargo run -p packet-cli -- stream --input live.pcap --flow-id 1 --format annotat
 # 其余命令（validate/protocols）
 cargo run -p packet-cli -- --help
 ```
+
+### 离线分析结果
+
+`analyze --format json` 每行输出一条 JSON 记录。指定 `-p` 时按消息输出，省略时按报文输出。诊断和运行统计写入 stderr。使用 `-o` 时 stdout 不重复输出结果，`--summary` 可单独保存包含流异常的 JSON 汇总。
+
+| 退出码 | 脚本应如何处理 |
+| --- | --- |
+| 0 | 分析完成，未发现影响结果的异常。仅有握手时可为零消息 |
+| 2 | 分析完成，结果可供排查。检查截断、校验失败、重叠冲突、流缺口、残帧、消息解析错误或传输层完全不匹配。单独执行 `validate` 时表示 PSL 无效 |
+| 1 | 参数、输入、输出或协议加载失败，包括缺少自定义分帧插件。检查 stderr |
+
+**脚本兼容性**　过去可能返回 0 的业务校验错误和残帧现在返回 2。字段树可用时消息为 `partial`，无法完成解析时为 `failed`。缺口前后的独立消息仍可为 `success`，应同时检查整个进程的退出码。
 
 ## 开发
 

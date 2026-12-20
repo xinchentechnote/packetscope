@@ -14,4 +14,5 @@ pub mod engine;
 pub mod table;
 
 pub use engine::{FlowEngine, FlowEvent};
+pub use packet_reassembly::SegmentFlagKind;
 pub use table::{FlowError, FlowTable};

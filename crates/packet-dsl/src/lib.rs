@@ -18,7 +18,7 @@ pub mod schema;
 pub mod validate;
 
 pub use lexer::RESERVED;
-pub use parser::parse;
+pub use parser::{parse, parse_validated};
 pub use schema::{
     BitFieldDef, ChecksumAlgo, CondExpr, CondOp, ConstraintExpr, Coverage, DispatchDef,
     DispatchEntry, DslError, EnumDef, EnumVariant, FieldDef, FieldKind, IntExpr, LenPrefixWidth,

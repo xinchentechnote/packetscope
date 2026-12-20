@@ -18,6 +18,7 @@
 pub mod eth;
 pub mod ipv4;
 pub mod pcap;
+pub mod streams;
 pub mod tcp;
 
 pub use eth::{ETHERTYPE_IPV4, MAC_BROADCAST, MAC_FIXTURE, ethernet_frame};

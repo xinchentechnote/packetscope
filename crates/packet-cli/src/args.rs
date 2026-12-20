@@ -93,6 +93,10 @@ pub struct AnalyzeArgs {
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
+    /// 将运行统计和流诊断写入单独的 JSON 文件
+    #[arg(long)]
+    pub summary: Option<PathBuf>,
+
     /// 仅分析指定 TCP 流
     #[arg(long)]
     pub stream_id: Option<u64>,

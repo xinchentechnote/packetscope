@@ -170,7 +170,7 @@ fn glse_md_udp_full_coverage() {
     body.extend_from_slice(b"600000  "); // char[8] pad_right
     body.push(b'O'); // phase = 'O' (Open)
     body.extend_from_slice(&25i16.to_le_bytes()); // change_pct scale(2)
-    body.push(0b1000_0101); // bits msb_first: halted=1, auction=0, book_depth=0b10, reserved=0b0101
+    body.push(0b1010_0101); // bits msb_first: halted=1, auction=0, book_depth=0b10, reserved=0b0101
     body.extend_from_slice(&123456i64.to_le_bytes()); // last_price scale(4)
     body.extend_from_slice(&999u64.to_le_bytes()); // last_qty
     body.extend_from_slice(&0.5f32.to_le_bytes()); // turn_over_rate
@@ -212,6 +212,7 @@ fn glse_md_udp_full_coverage() {
         "区间 dispatch 命中"
     );
     assert_eq!(m.frame_len as usize, body.len());
+    assert_eq!((m.flow_id, m.direction), (None, None));
 
     let MessageDetail::Parsed(tree) = &m.detail else {
         panic!("字段树");
@@ -220,9 +221,11 @@ fn glse_md_udp_full_coverage() {
     assert_eq!(u64_of(&find_field(&tree.fields, "msg_type").value), 0x10);
     // bits（msb_first：halted 从最高位起）
     let status = find_field(&tree.fields, "status");
-    assert_eq!(status.value, FieldValue::U8(0b1000_0101));
+    assert_eq!(status.value, FieldValue::U8(0b1010_0101));
     let halted = find_field(&status.children, "halted");
     assert_eq!(u64_of(&halted.value), 1, "msb_first: bit[0] = 最高位");
+    assert_eq!(u64_of(&find_field(&status.children, "auction").value), 0);
+    assert_eq!(u64_of(&find_field(&status.children, "reserved").value), 5);
     let book_depth = find_field(&status.children, "book_depth");
     assert_eq!(u64_of(&book_depth.value), 0b10);
     // scale 属性值原样（展示层换算）

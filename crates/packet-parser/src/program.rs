@@ -116,6 +116,7 @@ pub enum Inst {
     /// 保留该指令用于 children 分组边界）。
     GroupOpen {
         name: String,
+        field_name: String,
     },
     GroupClose,
 }
@@ -288,12 +289,13 @@ impl<'a> ProgramCompiler<'a> {
     }
 
     /// struct 内联展开（含防环：编译栈）。
-    fn emit_struct_inline(&mut self, s: &StructDef, _field_name: &str, out: &mut Vec<Inst>) {
+    fn emit_struct_inline(&mut self, s: &StructDef, field_name: &str, out: &mut Vec<Inst>) {
         if self.compiling.iter().any(|n| n == &s.name) {
             return; // 环：校验器已拒绝；编译期防御
         }
         out.push(Inst::GroupOpen {
             name: s.name.clone(),
+            field_name: field_name.to_owned(),
         });
         self.compiling.push(s.name.clone());
         let fields = s.fields.clone();
@@ -319,36 +321,17 @@ impl DispatchInfo {
         let mut offset = 0u32;
         for f in &schema.root.fields {
             if f.name == d.field {
-                let base = match &f.kind {
-                    FieldKind::Scalar { ft, .. } => *ft,
-                    _ => return None,
-                };
+                let (base, endian) = packet_dsl::validate::integer_field(schema, f)?;
                 return Some(Self {
                     field: d.field.to_string(),
                     offset,
                     base,
-                    endian: schema.default_endian,
+                    endian,
                 });
             }
-            let w = static_width(&f.kind)?;
-            offset += u32::from(w);
+            offset = offset.checked_add(packet_dsl::validate::static_field_len(schema, f)?)?;
         }
         None
-    }
-}
-
-/// 字段静态宽度（header 定长布局内）。
-fn static_width(kind: &FieldKind) -> Option<u8> {
-    match kind {
-        FieldKind::Scalar { ft, .. } => Some(ft.width()),
-        FieldKind::TypeRef { .. } | FieldKind::Nested { .. } => {
-            None // 由调用方展开；P4 限制：dispatch 前不挂 struct（规格 §10 D10）
-        }
-        FieldKind::FixStr { len, .. } => u8::try_from(*len).ok(),
-        FieldKind::ZStr { .. } | FieldKind::VarStr { .. } | FieldKind::Repeat { .. } => None,
-        FieldKind::Bits { container, .. } => Some(container.width()),
-        FieldKind::Checksum { .. } => None,
-        FieldKind::Pad { len } | FieldKind::Skip { len } => u8::try_from(*len).ok(),
     }
 }
 

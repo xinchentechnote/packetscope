@@ -325,7 +325,7 @@ pub fn format_summary(session: &crate::session::Session) -> String {
         s.push_str(&format!("{proto}: {count}\n"));
     }
     s.push_str(&format!(
-        "解析失败: truncated={truncated} checksum={cksum}；信息性: {informational}\n"
+        "L2–L4 解析失败: truncated={truncated} checksum={cksum}；信息性: {informational}\n"
     ));
     s
 }

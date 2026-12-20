@@ -283,15 +283,20 @@ fn pending_limit_drops_oldest_and_reports_overflow() {
     b.on_syn(0);
     b.on_segment(2, Bytes::from_static(b"aaaaa"), PKT, TS); // 5 字节 pending（洞 [1,2)）
     let e = b.on_segment(20, Bytes::from_static(b"bbbbbb"), PacketId(2), TS); // 6 字节 → 11 超 10
-    assert!(
-        e.iter()
-            .any(|ev| matches!(ev, ReassemblyEvent::BufferOverflow { dropped_bytes: 5 }))
-    );
+    assert!(e.iter().any(|ev| matches!(
+        ev,
+        ReassemblyEvent::BufferOverflow {
+            dropped_bytes: 5,
+            ..
+        }
+    )));
     assert!(b.pending_bytes() <= 10);
     // 最旧段被丢弃：填 [1,2) 后只交付 xx（offset = 1 - anchor(1) = 0）
     let e = b.on_segment(1, Bytes::from_static(b"xx"), PacketId(3), TS);
     let data = data_of(&e);
     assert_eq!(data, vec![(0, b"xx".to_vec())]);
+    b.on_idle_timeout();
+    assert_eq!(b.integrity(), &StreamIntegrity::Overflowed);
 }
 
 #[test]
@@ -320,4 +325,59 @@ fn seq_math_helpers() {
     // seq_delta 在大偏移下的行为（窗口 < 2^31 前提）
     assert_eq!(seq_delta(1000, 1000), 0);
     assert!(seq_delta(2_000_000_000u32, 0) > 0);
+}
+
+#[test]
+fn filling_segment_preserves_pending_bytes_and_reports_conflict() {
+    let mut b = buf();
+    b.on_syn(100);
+    b.on_segment(104, Bytes::from_static(b"DEF"), PacketId(2), TS);
+    let events = b.on_segment(101, Bytes::from_static(b"abcXY"), PacketId(3), TS);
+    assert_eq!(
+        data_of(&events),
+        [(0, b"abc".to_vec()), (3, b"DEF".to_vec())]
+    );
+    assert!(events.contains(&ReassemblyEvent::SegmentFlag {
+        kind: SegmentFlagKind::OverlapMismatch,
+        pkt: PacketId(3),
+        stream_offset: 3
+    }));
+    assert_eq!(b.pending_bytes(), 0);
+    assert_eq!(b.next_seq(), Some(107));
+    assert!(data_of(&b.on_idle_timeout()).is_empty());
+}
+
+#[test]
+fn eof_drains_pending_across_sequence_wrap_in_stream_order() {
+    let mut b = buf();
+    b.on_syn(u32::MAX - 5);
+    b.on_segment(1, Bytes::from_static(b"gh"), PacketId(2), TS);
+    b.on_segment(u32::MAX - 2, Bytes::from_static(b"cde"), PacketId(3), TS);
+    let events = b.on_idle_timeout();
+    assert_eq!(
+        data_of(&events),
+        [(2, b"cde".to_vec()), (6, b"gh".to_vec())]
+    );
+    assert_eq!(
+        b.gaps(),
+        [GapRange { start: 0, len: 2 }, GapRange { start: 5, len: 1 }]
+    );
+}
+
+#[test]
+fn fin_reveals_missing_tail_without_pending() {
+    let mut b = buf();
+    b.on_syn(100);
+    b.on_segment(101, Bytes::from_static(b"abc"), PKT, TS);
+    b.on_fin(107);
+    let events = b.on_idle_timeout();
+    assert!(events.contains(&ReassemblyEvent::GapAbandoned { from: 3, to: 6 }));
+    assert_eq!(
+        b.integrity(),
+        &StreamIntegrity::Missing {
+            ranges: vec![GapRange { start: 3, len: 3 }],
+        }
+    );
+    assert_eq!(b.delivered_bytes(), 3);
+    assert!(b.on_idle_timeout().is_empty());
 }

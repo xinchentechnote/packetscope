@@ -63,7 +63,7 @@ fn split_message_across_segments_reassembles() {
 fn out_of_order_segments_reorder_correctly() {
     let syn = tcp_over_ipv4_over_ethernet(C, S, 9001, 8080, 1000, 0, 0x02, b"");
     // 乱序发送：第二段先到，第一段后到
-    let second = tcp_over_ipv4_over_ethernet(C, S, 9001, 8080, 1005, 0, 0x18, b"WORLD");
+    let second = tcp_over_ipv4_over_ethernet(C, S, 9001, 8080, 1006, 0, 0x18, b"WORLD");
     let first = tcp_over_ipv4_over_ethernet(C, S, 9001, 8080, 1001, 0, 0x18, b"HELLO");
 
     let engine = analyze(&[(1, syn), (2, second), (3, first)]);
@@ -76,6 +76,29 @@ fn out_of_order_segments_reorder_correctly() {
         .collect();
     assert_eq!(&joined, b"HELLOWORLD", "乱序段必须按序列号重排");
     assert_eq!(flow.streams[0].stats.out_of_order, 1, "乱序段计数");
+}
+
+#[test]
+fn one_byte_overlap_keeps_first_arrival_and_offset() {
+    let syn = tcp_over_ipv4_over_ethernet(C, S, 9001, 8080, 1000, 0, 0x02, b"");
+    let second = tcp_over_ipv4_over_ethernet(C, S, 9001, 8080, 1005, 0, 0x18, b"WORLD");
+    let first = tcp_over_ipv4_over_ethernet(C, S, 9001, 8080, 1001, 0, 0x18, b"HELLO");
+    let engine = analyze(&[(1, syn), (2, second), (3, first)]);
+    let session = engine.session();
+    let flow = session.finished_flows().next().unwrap();
+    assert_eq!(
+        flow.anomalies,
+        [packet_model::FlowAnomaly::OverlapMismatch {
+            direction: Direction::ClientToServer,
+            stream_offset: 4,
+        }]
+    );
+    let chunks = session.stream_chunks(flow.id, Direction::ClientToServer);
+    let bytes: Vec<_> = chunks
+        .iter()
+        .flat_map(|c| c.bytes.iter().copied())
+        .collect();
+    assert_eq!(bytes, b"HELLWORLD");
 }
 
 #[test]
@@ -208,4 +231,59 @@ fn fin_stream_reports_complete_integrity() {
         flow.streams[0].integrity,
         packet_model::StreamIntegrity::Complete
     );
+}
+
+#[test]
+fn first_arrival_wins_in_both_directions() {
+    use packet_fixtures::streams;
+    for (frames, direction, isn, overlaps) in [
+        (
+            streams::overlapping_fill(),
+            Direction::ClientToServer,
+            100,
+            1,
+        ),
+        (
+            streams::server_out_of_order(),
+            Direction::ServerToClient,
+            300,
+            0,
+        ),
+    ] {
+        let engine = analyze(&frames);
+        let session = engine.session();
+        let flow = session.finished_flows().next().unwrap();
+        let stream = flow.stream(direction);
+        assert_eq!(stream.isn, Some(isn));
+        assert_eq!(stream.stats.overlaps, overlaps);
+        assert_eq!(stream.stats.retransmits, 0);
+        assert_eq!(stream.delivered_bytes, 6);
+        let chunks = session.stream_chunks(flow.id, direction);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(&chunks[0].bytes[..], b"abc");
+        assert_eq!(&chunks[1].bytes[..], b"DEF");
+        assert_eq!(
+            chunks[0].packets.first.0,
+            3 + u64::from(direction == Direction::ServerToClient)
+        );
+        assert_eq!(chunks[1].packets.first.0, chunks[0].packets.first.0 - 1);
+    }
+}
+
+#[test]
+fn active_flow_survives_until_eof() {
+    let engine = analyze(&packet_fixtures::streams::active_connection());
+    let session = engine.session();
+    assert_eq!(session.finished_flows().count(), 1);
+    let flow = session.finished_flows().next().unwrap();
+    assert_eq!(
+        flow.state,
+        packet_model::TcpFlowState::Closed(packet_model::CloseReason::CaptureEnd)
+    );
+    let bytes: Vec<_> = session
+        .stream_chunks(flow.id, Direction::ClientToServer)
+        .iter()
+        .flat_map(|c| c.bytes.iter().copied())
+        .collect();
+    assert_eq!(&bytes, b"abc");
 }

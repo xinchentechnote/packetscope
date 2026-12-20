@@ -105,43 +105,19 @@ impl crate::analyzer::ProtocolAnalyzer for SchemaAnalyzer {
             let mut offset = 0u32;
             let mut fields = Vec::new();
             for f in &self.schema.root.fields {
-                match &f.kind {
-                    packet_dsl::FieldKind::Scalar { ft, endian } => {
-                        fields.push((
-                            f.name.to_string(),
-                            offset,
-                            ft.width(),
-                            matches!(
-                                endian.unwrap_or(self.schema.default_endian),
-                                packet_model::Endian::Big
-                            ),
-                        ));
-                        offset += u32::from(ft.width());
-                    }
-                    packet_dsl::FieldKind::Bits { container, .. } => {
-                        fields.push((f.name.to_string(), offset, container.width(), true));
-                        offset += u32::from(container.width());
-                    }
-                    packet_dsl::FieldKind::TypeRef { type_name, endian } => {
-                        if let Some(e) = self.schema.enums.get(type_name) {
-                            fields.push((
-                                f.name.to_string(),
-                                offset,
-                                e.base.width(),
-                                matches!(
-                                    endian.unwrap_or(self.schema.default_endian),
-                                    packet_model::Endian::Big
-                                ),
-                            ));
-                            offset += u32::from(e.base.width());
-                        }
-                    }
-                    packet_dsl::FieldKind::FixStr { len, .. } => offset += *len,
-                    packet_dsl::FieldKind::Pad { len } | packet_dsl::FieldKind::Skip { len } => {
-                        offset += *len
-                    }
-                    _ => {}
+                if let Some((ft, endian)) = packet_dsl::validate::integer_field(&self.schema, f) {
+                    fields.push((
+                        f.name.to_string(),
+                        offset,
+                        ft.width(),
+                        endian == Endian::Big,
+                    ));
                 }
+                offset = packet_dsl::validate::static_field_len(&self.schema, f)
+                    .and_then(|width| offset.checked_add(width))
+                    .ok_or_else(|| {
+                        FramingError::Unsupported(format!("header.{} 缺少静态布局", f.name))
+                    })?;
             }
             return Ok(Box::new(packet_framing::HeaderCalcFramer::new(
                 *header_len,
@@ -164,7 +140,7 @@ impl crate::analyzer::ProtocolAnalyzer for SchemaAnalyzer {
                 status: ParseStatus::Pending,
             };
         };
-        let start = (self.prefix_len + info.offset) as usize;
+        let start = self.prefix_len as usize + info.offset as usize;
         let width = usize::from(info.base.width());
         if msg.bytes.len() < start + width {
             return DispatchSummary {
@@ -208,14 +184,14 @@ impl crate::analyzer::ProtocolAnalyzer for SchemaAnalyzer {
     }
 
     fn parse_detail(&self, msg: &FramedMessage) -> Result<FieldTree, ParseFailure> {
-        let enums = self.schema.enums.clone();
+        let enums = &self.schema.enums;
         // header（含 dispatch 字段；起点 = 前缀保留字节之后）
         let (header_tree, end, scalars) = run(
             &self.header_program,
             &msg.bytes,
             self.prefix_len,
             &BTreeMap::new(),
-            &enums,
+            enums,
         )?;
         // 变体（从 header 之后）
         let type_name = self
@@ -232,7 +208,7 @@ impl crate::analyzer::ProtocolAnalyzer for SchemaAnalyzer {
         });
         let mut fields = header_tree.fields;
         if let Some(vp) = variant_program {
-            let (vtree, _end, _scalars) = run(vp, &msg.bytes, end, &scalars, &enums)?;
+            let (vtree, _end, _scalars) = run(vp, &msg.bytes, end, &scalars, enums)?;
             fields.extend(vtree.fields);
         } else if type_name == "Unknown" {
             // D5 内建 raw：payload 整体作为原始字段
@@ -257,16 +233,16 @@ impl crate::analyzer::ProtocolAnalyzer for SchemaAnalyzer {
 fn read_u64(base: packet_dsl::ScalarType, raw: &[u8], endian: Endian) -> u64 {
     use packet_dsl::ScalarType;
     match base {
-        ScalarType::U8 | ScalarType::Char => u64::from(raw[0]),
-        ScalarType::U16 => match endian {
+        ScalarType::U8 | ScalarType::I8 | ScalarType::Char => u64::from(raw[0]),
+        ScalarType::U16 | ScalarType::I16 => match endian {
             Endian::Big => u64::from(u16::from_be_bytes([raw[0], raw[1]])),
             Endian::Little => u64::from(u16::from_le_bytes([raw[0], raw[1]])),
         },
-        ScalarType::U32 => match endian {
+        ScalarType::U32 | ScalarType::I32 => match endian {
             Endian::Big => u64::from(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])),
             Endian::Little => u64::from(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])),
         },
-        ScalarType::U64 => match endian {
+        ScalarType::U64 | ScalarType::I64 => match endian {
             Endian::Big => u64::from_be_bytes([
                 raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
             ]),
@@ -354,7 +330,64 @@ mod tests {
         let bytes = Bytes::from(vec![12, 0, 0, 0, 1, 0]); // 头部截断
         let err = a.parse_detail(&framed(bytes)).expect_err("must fail");
         assert_eq!(err.stage, packet_model::ParseStage::Field);
-        assert!(err.recovered);
+        assert_eq!(err.offset, 6);
+        assert!(!err.recovered);
+    }
+
+    #[test]
+    fn dotted_references_do_not_leak_between_structs_or_shadow_the_header() {
+        let src="protocol T v1.0.0 { transport tcp; framing fixed { len 6; }
+            header { u8 n; } struct Size {u8 n;}
+            message M { Size first; Size second; string txt : len(first.n), when(second.n == 3); string end : len(n); }
+        }";
+        let analyzer = SchemaAnalyzer::new(Arc::new(packet_dsl::parse_validated(src).unwrap()));
+        let tree = analyzer
+            .parse_detail(&framed(Bytes::from_static(b"\x01\x02\x03abc")))
+            .unwrap();
+        assert_eq!(tree.fields[3].value.as_str(), Some("ab"));
+        assert_eq!(tree.fields[4].value.as_str(), Some("c"));
+    }
+
+    #[test]
+    fn absent_conditional_length_is_a_field_failure() {
+        let src = "protocol T v1.0.0 { transport tcp; framing fixed { len 1; }
+            message M { u8 flag; u8 n : when(flag == 1); string txt : len(n); }
+        }";
+        let analyzer = SchemaAnalyzer::new(Arc::new(packet_dsl::parse_validated(src).unwrap()));
+        let err = analyzer
+            .parse_detail(&framed(Bytes::from_static(b"\0")))
+            .unwrap_err();
+        assert_eq!(err.offset, 1);
+        assert!(err.message.contains("txt"));
+    }
+
+    #[test]
+    fn dispatch_handles_wide_static_offsets_and_local_endian() {
+        let src = "protocol T v1.0.0 { transport tcp; endian big; framing fixed { len 302; }
+            header { skip 300; u16 kind : endian(little); }
+            dispatch kind { 258 => Data; } message Data {}
+        }";
+        let analyzer = SchemaAnalyzer::new(Arc::new(packet_dsl::parse_validated(src).unwrap()));
+        let mut bytes = vec![0; 300];
+        bytes.extend_from_slice(&[2, 1]);
+        let summary = analyzer.dispatch_summary(&framed(bytes.into()));
+        assert_eq!(summary.message_type, Some(258));
+        assert_eq!(summary.type_name.as_deref(), Some("Data"));
+    }
+
+    #[test]
+    fn invalid_checksum_range_retains_diagnostic() {
+        let src = "protocol T v1.0.0 { transport tcp; framing fixed { len 2; }
+            message M { checksum u16 sum : add, over(5); }
+        }";
+        let analyzer = SchemaAnalyzer::new(Arc::new(packet_dsl::parse_validated(src).unwrap()));
+        let tree = analyzer
+            .parse_detail(&framed(Bytes::from_static(b"\0\0")))
+            .unwrap();
+        assert!(matches!(
+            tree.fields[0].status,
+            packet_model::FieldStatus::Invalid(_)
+        ));
     }
 
     #[test]

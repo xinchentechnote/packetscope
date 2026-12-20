@@ -211,7 +211,7 @@ message M { Side side; SessionInfo session; }    // 枚举/结构引用同形：
 
 适用：framing `total = ...`、`len()/count()` 的字段引用、`when(...)`。
 限定：只有 `+ *`（无减除）、比较六种、`&& || !`（无位运算）、括号。
-字段引用可点分下钻（`flags.priority`、`body.levels_len`），静态校验存在性与整数性。
+`len`、`count` 与 `when` 先查找所在结构内已经声明的字段，再查找公共头部。不能引用其他消息的局部字段。结构和位组可按字段名逐层访问（`flags.priority`、`body.levels_len`），最终值必须是整数、整数枚举或位字段。运行时若长度或计数来源因条件不成立而缺席，消息解析失败并报告偏移。`header_calc` 的长度表达式引用头部的顶层整数字段，声明的 `header_len` 必须与静态布局长度一致。
 **不允许**裸整数作布尔条件；`remaining` 只在 `when` 中可用。
 
 ## 8. 校验规则（`packetscope validate` 的静态检查清单）

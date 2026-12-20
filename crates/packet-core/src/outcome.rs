@@ -1,0 +1,142 @@
+//! 与输出格式无关的运行诊断。流偏移和字段的消息内偏移分开记录。
+use crate::Session;
+use packet_model::{DecodedField, Direction, FieldStatus, FlowId, ParseStatus};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct StreamIssue {
+    pub code: &'static str,
+    pub stage: &'static str,
+    pub flow_id: u64,
+    pub direction: &'static str,
+    pub stream_offset: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packet_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub received: Option<usize>,
+    pub reason: String,
+}
+
+impl StreamIssue {
+    pub(crate) fn new(
+        flow: FlowId,
+        dir: Direction,
+        offset: u64,
+        code: &'static str,
+        reason: String,
+    ) -> Self {
+        Self {
+            flow_id: flow.0,
+            direction: dir.label(),
+            stream_offset: offset,
+            code,
+            stage: match code {
+                "gap" | "overflow" | "overlap_mismatch" => "reassembly",
+                _ => "framing",
+            },
+            end_offset: None,
+            resume_at: None,
+            packet_id: None,
+            expected: None,
+            received: None,
+            reason,
+        }
+    }
+
+    pub(crate) fn through(mut self, end: u64) -> Self {
+        self.end_offset = Some(end);
+        self
+    }
+
+    pub(crate) fn tail(
+        flow: FlowId,
+        dir: Direction,
+        frame: packet_framing::IncompleteFrame,
+    ) -> Self {
+        let expected = frame
+            .expected
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "unknown".into());
+        let mut issue = Self::new(
+            flow,
+            dir,
+            frame.stream_offset,
+            "incomplete_frame",
+            format!("expected={expected} received={}", frame.received),
+        );
+        issue.expected = frame.expected;
+        issue.received = Some(frame.received);
+        issue
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct RunSummary<'a> {
+    pub packets: usize,
+    pub messages: usize,
+    pub truncated: usize,
+    pub bad_checksum: usize,
+    pub partial: usize,
+    pub failed: usize,
+    pub pending: usize,
+    pub skipped_transport: usize,
+    pub unmatched_transport: Option<String>,
+    pub stream_issues: &'a [StreamIssue],
+}
+
+impl<'a> RunSummary<'a> {
+    pub(crate) fn new(
+        session: &Session,
+        issues: &'a [StreamIssue],
+        protocol: Option<packet_dsl::Transport>,
+        matched: usize,
+    ) -> Self {
+        let (truncated, bad_checksum, _) = session.issue_stats();
+        let packets = session.packet_count();
+        let mut summary = Self {
+            packets,
+            messages: session.message_count(),
+            truncated,
+            bad_checksum,
+            partial: 0,
+            failed: 0,
+            pending: 0,
+            skipped_transport: if protocol.is_some() {
+                packets.saturating_sub(matched)
+            } else {
+                0
+            },
+            unmatched_transport: protocol
+                .filter(|_| packets != 0 && matched == 0)
+                .map(|t| t.to_string()),
+            stream_issues: issues,
+        };
+        for m in session.messages() {
+            match m.status {
+                ParseStatus::Partial => summary.partial += 1,
+                ParseStatus::Failed => summary.failed += 1,
+                ParseStatus::Pending => summary.pending += 1,
+                ParseStatus::Ok => {}
+            }
+        }
+        summary
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.truncated + self.bad_checksum + self.partial + self.failed > 0
+            || self.unmatched_transport.is_some()
+            || !self.stream_issues.is_empty()
+    }
+}
+
+pub(crate) fn has_field_errors(fields: &[DecodedField]) -> bool {
+    fields
+        .iter()
+        .any(|f| f.status != FieldStatus::Ok || has_field_errors(&f.children))
+}

@@ -2758,8 +2758,10 @@ dependencies = [
  "packet-capture",
  "packet-core",
  "packet-dsl",
+ "packet-fixtures",
  "packet-model",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

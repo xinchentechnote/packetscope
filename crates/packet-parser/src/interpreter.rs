@@ -42,15 +42,16 @@ pub fn run(
     let mut ctx = Ctx {
         frame,
         offset: start_offset,
-        scalars: inherited_scalars.clone(),
+        scalars: BTreeMap::new(),
+        header: inherited_scalars,
+        scopes: Vec::new(),
+        steps: 0,
         fields: Vec::new(),
         path: Vec::new(),
         error: None,
-        group_start: Vec::new(),
-        group_name: Vec::new(),
     };
     run_range(
-        program.insts.clone(),
+        &program.insts,
         &mut ctx,
         0,
         program.insts.len(),
@@ -63,25 +64,24 @@ pub fn run(
 
 /// 解释指令区间 `[from, to)`。
 fn run_range(
-    insts: Vec<Inst>,
+    insts: &[Inst],
     ctx: &mut Ctx,
     from: usize,
     to: usize,
     schema_enums: &BTreeMap<String, packet_dsl::EnumDef>,
 ) -> Result<(), ParseFailure> {
     let mut ip = from;
-    let mut guard = 0usize;
+
     while ip < to {
-        guard += 1;
-        if guard > 200_000 {
+        ctx.steps += 1;
+        if ctx.steps > 200_000 {
             return Err(ParseFailure::new(
                 ParseStage::Field,
                 ctx.offset,
                 "指令步数超限（防御异常 Schema）",
             ));
         }
-        let inst = insts[ip].clone();
-        match &inst {
+        match &insts[ip] {
             Inst::Scalar {
                 name,
                 ft,
@@ -189,7 +189,7 @@ fn run_range(
             Inst::VarStr { name, len, display } => {
                 let str_len = match len {
                     LengthSpec::Const(n) => Some(*n as usize),
-                    LengthSpec::Field(s) => ctx.scalars.get(s).map(|v| *v as usize),
+                    LengthSpec::Field(s) => ctx.scalar(s).and_then(|v| usize::try_from(v).ok()),
                     LengthSpec::Prefix { width, endian } => {
                         let w = *width as usize;
                         let Some(prefix_raw) = take(ctx, w) else {
@@ -217,7 +217,11 @@ fn run_range(
                     }
                 };
                 let Some(str_len) = str_len else {
-                    continue; // 兄弟字段缺失：字段缺席
+                    return Err(ParseFailure::new(
+                        ParseStage::Field,
+                        ctx.offset,
+                        format!("{name} 长度来源不可用"),
+                    ));
                 };
                 let Some(raw) = take(ctx, str_len) else {
                     record_truncated(ctx, name, ctx.offset, str_len);
@@ -305,7 +309,7 @@ fn run_range(
                         children: Vec::new(),
                     });
                     ctx.scalars.insert(format!("{name}.{bname}"), bv);
-                    bit_cursor = hi;
+                    bit_cursor = if *lsb_first { hi } else { lo };
                 }
                 let (off, path) = (ctx.offset, ctx.path_of(name));
                 ctx.fields.push(DecodedField {
@@ -335,17 +339,22 @@ fn run_range(
                     return Err(truncated_failure(ctx));
                 };
                 let expected = read_scalar_value(width_to_ft(*width), &raw, *endian);
-                let calc_start = match coverage {
-                    Coverage::All => 0u32,
-                    Coverage::From(s) => *s,
-                    Coverage::Between { start, .. } => *start,
+                let (start, end) = match coverage {
+                    Coverage::All => (0, ctx.offset),
+                    Coverage::From(s) => (*s, ctx.offset),
+                    Coverage::Between { start, end } => (*start, *end),
                 };
-                let computed =
-                    compute_checksum(*algo, &ctx.frame[calc_start as usize..ctx.offset as usize]);
-                let status = if computed == expected.as_u64().unwrap_or(u64::MAX) {
-                    FieldStatus::Ok
-                } else {
-                    FieldStatus::ChecksumMismatch
+                let status = match ctx.frame.get(start as usize..end as usize) {
+                    Some(bytes) if end <= ctx.offset => {
+                        if expected.as_u64() == Some(compute_checksum(*algo, bytes)) {
+                            FieldStatus::Ok
+                        } else {
+                            FieldStatus::ChecksumMismatch
+                        }
+                    }
+                    _ => FieldStatus::Invalid(
+                        format!("校验区间 [{start},{end}) 超出字段前的数据范围").into(),
+                    ),
                 };
                 let (off, path) = (ctx.offset, ctx.path_of(name));
                 ctx.fields.push(DecodedField {
@@ -378,7 +387,7 @@ fn run_range(
             } => {
                 let n = match count {
                     LengthSpec::Const(c) => Some(*c as u64),
-                    LengthSpec::Field(s) => ctx.scalars.get(s).copied(),
+                    LengthSpec::Field(s) => ctx.scalar(s),
                     LengthSpec::Prefix { width, endian } => {
                         let w = *width as usize;
                         let Some(prefix_raw) = take(ctx, w) else {
@@ -405,17 +414,27 @@ fn run_range(
                     }
                 };
                 let Some(n) = n else {
-                    ip = *end_ip; // count 来源缺失：repeat 缺席
-                    continue;
+                    return Err(ParseFailure::new(
+                        ParseStage::Field,
+                        ctx.offset,
+                        format!("{name} 计数来源不可用"),
+                    ));
                 };
                 // 元素字段追加到共享 ctx.fields；循环后 drain 为 children
                 let fields_start = ctx.fields.len();
                 for i in 0..n {
                     ctx.path.push(format!("{name}[{i}]"));
-                    let sub = run_range(insts.clone(), ctx, ip + 1, *end_ip, schema_enums);
+                    let parent = std::mem::take(&mut ctx.scalars);
+                    let before = ctx.offset;
+                    run_range(insts, ctx, ip + 1, *end_ip, schema_enums)?;
                     ctx.path.pop();
-                    if sub.is_err() {
-                        break; // 元素失败：停止重复（已产出保留）
+                    ctx.scalars = parent;
+                    if ctx.offset == before && i + 1 < n {
+                        return Err(ParseFailure::new(
+                            ParseStage::Field,
+                            before,
+                            format!("{name} 重复元素未消费字节"),
+                        ));
                     }
                 }
                 let children: Vec<DecodedField> = ctx.fields.drain(fields_start..).collect();
@@ -443,7 +462,7 @@ fn run_range(
                 // 由 RepeatOpen 跳转处理；直接到达（无 Open 包裹）跳过
             }
             Inst::Cond { cond, else_ip } => {
-                if !eval_cond(cond, &ctx.scalars, ctx.frame.len(), ctx.offset) {
+                if !eval_cond(cond, ctx) {
                     ip = *else_ip;
                     continue;
                 }
@@ -452,20 +471,33 @@ fn run_range(
                 ip = *target;
                 continue;
             }
-            Inst::GroupOpen { name } => {
-                ctx.path.push(name.clone());
-                // 折叠标记：记录当前字段数与组名（组字段名 = 组名）
-                ctx.group_start.push(ctx.fields.len());
-                ctx.group_name.push(name.clone());
+            Inst::GroupOpen { name, field_name } => {
+                ctx.scopes.push(GroupScope {
+                    field: field_name.clone(),
+                    name: name.clone(),
+                    start: ctx.fields.len(),
+                    parent: std::mem::take(&mut ctx.scalars),
+                });
+                ctx.path.push(field_name.clone());
             }
             Inst::GroupClose => {
-                if let (Some(start), Some(gname)) = (ctx.group_start.pop(), ctx.group_name.pop()) {
+                if let Some(GroupScope {
+                    field,
+                    name: gname,
+                    start,
+                    mut parent,
+                }) = ctx.scopes.pop()
+                {
+                    for (key, value) in std::mem::take(&mut ctx.scalars) {
+                        parent.insert(format!("{field}.{key}"), value);
+                    }
+                    ctx.scalars = parent;
                     let children: Vec<DecodedField> = ctx.fields.drain(start..).collect();
                     ctx.path.pop();
                     if let Some(first) = children.first() {
                         ctx.fields.push(DecodedField {
                             name: SmolStr::from(gname.as_str()),
-                            path: ctx.path_of(&gname),
+                            path: ctx.path_of(&field),
                             value: FieldValue::Null,
                             offset: first.offset,
                             length: 0,
@@ -484,18 +516,33 @@ fn run_range(
     Ok(())
 }
 
+struct GroupScope {
+    field: String,
+    name: String,
+    start: usize,
+    parent: BTreeMap<String, u64>,
+}
+
 struct Ctx<'a> {
     frame: &'a Bytes,
     offset: u32,
     scalars: BTreeMap<String, u64>,
+    header: &'a BTreeMap<String, u64>,
+    scopes: Vec<GroupScope>,
+    steps: usize,
     fields: Vec<DecodedField>,
     path: Vec<String>,
     error: Option<(u32, String)>,
-    group_start: Vec<usize>,
-    group_name: Vec<String>,
 }
 
 impl Ctx<'_> {
+    fn scalar(&self, name: &str) -> Option<u64> {
+        self.scalars
+            .get(name)
+            .or_else(|| self.header.get(name))
+            .copied()
+    }
+
     fn path_of(&self, leaf: &str) -> Vec<SmolStr> {
         let mut p: Vec<SmolStr> = self
             .path
@@ -509,10 +556,7 @@ impl Ctx<'_> {
 
 fn take(ctx: &mut Ctx, n: usize) -> Option<Vec<u8>> {
     let start = ctx.offset as usize;
-    if start + n > ctx.frame.len() {
-        return None;
-    }
-    Some(ctx.frame[start..start + n].to_vec())
+    Some(ctx.frame.get(start..start.checked_add(n)?)?.to_vec())
 }
 
 fn frame_slice(frame: &Bytes, offset: u32, len: usize) -> Bytes {
@@ -530,9 +574,7 @@ fn record_truncated(ctx: &mut Ctx, name: &str, offset: u32, needed: usize) {
 
 fn truncated_failure(ctx: &Ctx) -> ParseFailure {
     let (offset, msg) = ctx.error.clone().unwrap_or((ctx.offset, "数据不足".into()));
-    let mut f = ParseFailure::new(ParseStage::Field, offset, msg);
-    f.recovered = true;
-    f
+    ParseFailure::new(ParseStage::Field, offset, msg)
 }
 
 fn finish(ctx: Ctx) -> Result<FieldTree, ParseFailure> {
@@ -653,18 +695,10 @@ fn check_constraint(c: &Option<ConstraintExpr>, value: &FieldValue) -> FieldStat
 }
 
 /// 条件求值（when）。
-fn eval_cond(
-    cond: &CondExpr,
-    scalars: &BTreeMap<String, u64>,
-    frame_len: usize,
-    offset: u32,
-) -> bool {
+fn eval_cond(cond: &CondExpr, ctx: &Ctx) -> bool {
     match cond {
         CondExpr::Cmp { lhs, op, rhs } => {
-            let (Some(l), Some(r)) = (
-                eval_int(lhs, scalars, frame_len, offset),
-                eval_int(rhs, scalars, frame_len, offset),
-            ) else {
+            let (Some(l), Some(r)) = (eval_int(lhs, ctx), eval_int(rhs, ctx)) else {
                 return false;
             };
             match op {
@@ -676,33 +710,21 @@ fn eval_cond(
                 CondOp::Le => l <= r,
             }
         }
-        CondExpr::And(a, b) => {
-            eval_cond(a, scalars, frame_len, offset) && eval_cond(b, scalars, frame_len, offset)
-        }
-        CondExpr::Or(a, b) => {
-            eval_cond(a, scalars, frame_len, offset) || eval_cond(b, scalars, frame_len, offset)
-        }
-        CondExpr::Not(a) => !eval_cond(a, scalars, frame_len, offset),
+        CondExpr::And(a, b) => eval_cond(a, ctx) && eval_cond(b, ctx),
+        CondExpr::Or(a, b) => eval_cond(a, ctx) || eval_cond(b, ctx),
+        CondExpr::Not(a) => !eval_cond(a, ctx),
     }
 }
 
-fn eval_int(
-    e: &IntExpr,
-    scalars: &BTreeMap<String, u64>,
-    frame_len: usize,
-    offset: u32,
-) -> Option<u64> {
+fn eval_int(e: &IntExpr, ctx: &Ctx) -> Option<u64> {
     match e {
         IntExpr::Const(n) => Some(*n),
-        IntExpr::Field(name) => scalars.get(name.as_str()).copied(),
+        IntExpr::Field(name) => ctx.scalar(name),
         IntExpr::Remaining => {
-            Some(u64::try_from(frame_len.saturating_sub(offset as usize)).unwrap_or(0))
+            Some(u64::try_from(ctx.frame.len().saturating_sub(ctx.offset as usize)).unwrap_or(0))
         }
-        IntExpr::Add(a, b) => Some(
-            eval_int(a, scalars, frame_len, offset)?
-                .saturating_add(eval_int(b, scalars, frame_len, offset)?),
-        ),
-        IntExpr::Mul(a, k) => Some(eval_int(a, scalars, frame_len, offset)?.saturating_mul(*k)),
+        IntExpr::Add(a, b) => Some(eval_int(a, ctx)?.saturating_add(eval_int(b, ctx)?)),
+        IntExpr::Mul(a, k) => Some(eval_int(a, ctx)?.saturating_mul(*k)),
     }
 }
 

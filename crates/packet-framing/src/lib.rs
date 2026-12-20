@@ -19,7 +19,7 @@ pub mod framers;
 pub mod spec;
 
 pub use assembler::StreamAssembler;
-pub use framer::{FramedMessage, GapSpan, MessageFramer, ResyncAction};
+pub use framer::{FramedMessage, GapSpan, IncompleteFrame, MessageFramer, ResyncAction};
 pub use framers::{
     DelimiterFramer, FixedFramer, HeaderCalcFramer, LengthPrefixFramer, PerDatagramFramer,
     build_framer,

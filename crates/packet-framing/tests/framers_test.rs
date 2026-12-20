@@ -163,3 +163,69 @@ proptest! {
         prop_assert!(out.len() <= prefix_vals.len());
     }
 }
+
+#[test]
+fn incomplete_and_finish_report_tail_once() {
+    let mut f = LengthPrefixFramer::new(0, packet_framing::LenWidth::U16, Endian::Big, true, 2, 32);
+    assert!(feed(&mut f, &[(0, b"\0")]).is_empty());
+    assert_eq!(f.incomplete().unwrap().expected, None);
+    let msgs = feed(&mut f, &[(1, b"\x03a\0\x06b")]);
+    assert_eq!(msgs.len(), 1);
+    let tail = f.finish().unwrap();
+    assert_eq!(
+        (tail.stream_offset, tail.expected, tail.received),
+        (3, Some(6), 3)
+    );
+    assert!(f.finish().is_none());
+}
+
+#[test]
+fn gap_resumes_only_at_proven_frame_boundaries() {
+    let mut f = FixedFramer::new(4);
+    feed(&mut f, &[(0, b"ab")]);
+    let gap = GapSpan { from: 2, to: 6 };
+    assert_eq!(f.on_gap(gap, false), ResyncAction::Wait);
+    assert_eq!(f.incomplete().unwrap().received, 2);
+    assert_eq!(f.on_gap(gap, true), ResyncAction::SkipTo { at: 8 });
+    let frames = feed(&mut f, &[(8, b"next")]);
+    assert_eq!(
+        (frames[0].stream_offset, &frames[0].bytes[..]),
+        (8, &b"next"[..])
+    );
+
+    let mut h = HeaderCalcFramer::new(
+        2,
+        packet_framing::LenExpr::Field("n".into()),
+        64,
+        vec![("n".into(), 0, 2, true)],
+    );
+    feed(&mut h, &[(0, b"\0\x08")]);
+    assert_eq!(h.on_gap(gap, true), ResyncAction::SkipTo { at: 8 });
+    assert_eq!(feed(&mut h, &[(8, b"\0\x03x")])[0].stream_offset, 8);
+    assert_eq!(
+        h.on_gap(GapSpan { from: 11, to: 14 }, true),
+        ResyncAction::Stop
+    );
+}
+
+#[test]
+fn delimiter_skips_partial_suffix_even_when_separator_is_split() {
+    let mut f = DelimiterFramer::new(Bytes::from_static(b"\r\n"), false, 32);
+    feed(&mut f, &[(0, b"a")]);
+    f.on_gap(GapSpan { from: 1, to: 4 }, true);
+    let frames = feed(&mut f, &[(4, b"suffix\r"), (11, b"\nnext\r\n")]);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].stream_offset, 12);
+    assert_eq!(&frames[0].bytes[..], b"next");
+    assert_eq!(f.take_discarded(), 8);
+    assert_eq!(f.take_discarded(), 0);
+}
+
+#[test]
+fn malformed_prefix_and_non_contiguous_push_are_reported() {
+    let mut f = LengthPrefixFramer::new(0, packet_framing::LenWidth::U8, Endian::Big, true, 2, 32);
+    assert_eq!(feed(&mut f, &[(0, b"\0\x02x")])[0].stream_offset, 1);
+    assert_eq!(f.take_discarded(), 1);
+    assert!(feed(&mut f, &[(8, b"\x02x")]).is_empty());
+    assert_eq!(f.take_discarded(), 2);
+}

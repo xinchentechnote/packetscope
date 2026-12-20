@@ -394,3 +394,31 @@ fn eof_settles_unfinished_streams_with_missing_integrity() {
         other => panic!("expected missing, got {other:?}"),
     }
 }
+
+#[test]
+fn repeated_syn_preserves_flow_until_actual_idle_deadline() {
+    let mut e = engine();
+    let syn = TcpInput {
+        src: client(),
+        dst: server(),
+        seq: 100,
+        flags: F_SYN,
+        payload: b"",
+    };
+    feed(&mut e, &syn, TS);
+    let id = e.table().iter_by_id().next().unwrap().id;
+    assert!(feed(&mut e, &syn, Timestamp::from_unix_secs(2)).is_empty());
+    let ack = TcpInput {
+        seq: 101,
+        flags: F_ACK,
+        ..syn
+    };
+    for t in [200, 199, 499] {
+        let events = feed(&mut e, &ack, Timestamp::from_unix_secs(t));
+        assert!(events.is_empty());
+        assert_eq!(e.table().iter_by_id().next().unwrap().id, id);
+    }
+    let events = feed(&mut e, &ack, Timestamp::from_unix_secs(799));
+    assert!(events.iter().any(|event| matches!(event, FlowEvent::Closed {flow}
+        if flow.id == id && flow.state == packet_model::TcpFlowState::Closed(CloseReason::IdleTimeout))));
+}

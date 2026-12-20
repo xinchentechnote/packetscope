@@ -1,9 +1,10 @@
-//! proptest：重组器三性质（docs/architecture.md §10.1 Property ①②③）。
+//! proptest：重组器四性质（docs/tcp-reassembly.md §4）。
 //!
 //! - **P1 分片不变性**：同一字节流按任意方式分片发送（顺序或乱序），
 //!   重组结果必须还原原始字节流；
 //! - **P2 重传不重复**：任意有效重传不产生重复交付（交付总量不变）；
-//! - **P3 偏移有界**：所有 Data 事件的 stream_offset/长度都落在流范围内。
+//! - **P3 偏移有界**：所有 Data 事件的 stream_offset/长度都落在流范围内；
+//! - **P4 重叠与冲突**：逐字节对照首次到达的值、来源包与交付次序。
 
 use std::collections::BTreeMap;
 
@@ -11,7 +12,7 @@ use bytes::Bytes;
 use proptest::prelude::*;
 
 use packet_model::{PacketId, Timestamp};
-use packet_reassembly::{ReassemblyConfig, ReassemblyEvent, TcpStreamBuffer};
+use packet_reassembly::{ReassemblyConfig, ReassemblyEvent, SegmentFlagKind, TcpStreamBuffer};
 
 const TS: Timestamp = Timestamp::UNIX_EPOCH;
 
@@ -131,20 +132,64 @@ proptest! {
     fn prop_delivered_ranges_are_bounded_and_disjoint(
         (stream, fragments, seed) in arb_stream_with_fragments(),
     ) {
-        let (data, _) = run(&fragments, seed, None);
-        let keys: Vec<u64> = data.keys().copied().collect();
-        for w in keys.windows(2) {
-            let gap = w[1] - w[0];
-            let prev_len = data[&w[0]].len() as u64;
-            prop_assert!(
-                gap >= prev_len,
-                "交付区间重叠：offset {} 间隔 {} < 前段长 {}",
-                w[0],
-                gap,
-                prev_len
-            );
+        let (_, events) = run(&fragments, seed, None);
+        let mut end = 0;
+        for event in events {
+            if let ReassemblyEvent::Data { stream_offset, bytes, .. } = event {
+                prop_assert_eq!(stream_offset, end);
+                end += bytes.len() as u64;
+            }
         }
-        let total: usize = data.values().map(|v| v.len()).sum();
-        prop_assert!(total <= stream.len(), "交付总量 {} 超过流长 {}", total, stream.len());
+        prop_assert_eq!(end, stream.len() as u64);
+    }
+
+    /// 不预先切分流，独立生成每个段，允许任意交叠、空洞和跨零点乱序。
+    #[test]
+    fn prop_first_arrival_per_byte(
+        anchor in prop_oneof![any::<u32>(), (u32::MAX - 64)..=u32::MAX],
+        segments in proptest::collection::vec(
+            (0usize..64, proptest::collection::vec(any::<u8>(), 1..24)), 1..32
+        ),
+        fill in any::<bool>(),
+    ) {
+        let mut b = TcpStreamBuffer::new(ReassemblyConfig::default());
+        b.on_syn(anchor.wrapping_sub(1));
+        let mut expected = BTreeMap::new();
+        let mut events = Vec::new();
+        let mut next = 0usize;
+        // 一半样本最后填满所有洞，其余保留缺口至 EOF。
+        let tail = fill.then(|| (0, vec![0u8; 88]));
+        for (i, (start, data)) in segments.into_iter().chain(tail).enumerate() {
+            let pkt = PacketId(i as u64 + 1);
+            let mut mismatch = None;
+            for (offset, &value) in (start..).zip(&data) {
+                let (original, _) = *expected.entry(offset).or_insert((value, pkt));
+                if offset >= next && original != value {
+                    mismatch.get_or_insert(offset as u64);
+                }
+            }
+            let batch = b.on_segment(anchor.wrapping_add(start as u32), Bytes::from(data), pkt, TS);
+            let actual_mismatch = batch.iter().find_map(|e| match e {
+                ReassemblyEvent::SegmentFlag { kind: SegmentFlagKind::OverlapMismatch, stream_offset, .. } => Some(*stream_offset),
+                _ => None,
+            });
+            prop_assert_eq!(actual_mismatch, mismatch);
+            events.extend(batch);
+            while expected.contains_key(&next) { next += 1; }
+            prop_assert_eq!(b.delivered_bytes(), next as u64);
+            prop_assert_eq!(b.pending_bytes(), expected.len() - next);
+        }
+        events.extend(b.on_idle_timeout());
+        let mut reference = expected.into_iter();
+        for event in events {
+            if let ReassemblyEvent::Data {stream_offset, bytes, packets, start_seq} = event {
+                prop_assert_eq!(start_seq, anchor.wrapping_add(stream_offset as u32));
+                for (i, &value) in bytes.iter().enumerate() {
+                    prop_assert_eq!(reference.next(), Some((stream_offset as usize + i, (value, packets.first))));
+                }
+            }
+        }
+        prop_assert_eq!(reference.next(), None);
+        prop_assert_eq!(b.pending_bytes(), 0);
     }
 }
