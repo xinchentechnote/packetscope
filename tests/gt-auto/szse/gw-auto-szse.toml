@@ -1,0 +1,18 @@
+# Direct gt-auto runs use this loopback port. check-exchanges.py assigns a temporary port.
+receive_timeout_ms = 3000
+
+[[simulators]]
+name = "szse_bin_tgw_1"
+type = "tgw"
+communication = "tcp"
+protocol = "binary-szse"
+listen_address = "[::1]:9003"
+auto_start = true
+
+[[simulators]]
+name = "szse_bin_oms_1"
+type = "oms"
+communication = "tcp"
+protocol = "binary-szse"
+server_address = "[::1]:9003"
+auto_start = false

@@ -1,0 +1,9 @@
+case_id,case_title,step_id,sleep_ms,step_desc,action_type,verify_required,test_tool,msg_type,test_data
+szse,Loopback order,SendLogon,5,OMS send Logon,Send,N,szse_bin_oms_1,1,szse_1
+,,ReceivePlatformStateInfo,5,OMS receive PlatformStateInfo,Receive,Y,szse_bin_oms_1,6,szse_6
+,,SendHeartbeat,5,OMS send Heartbeat,Send,N,szse_bin_oms_1,3,szse_3
+,,ReceiveHeartbeat,5,TGW receive Heartbeat,Receive,Y,szse_bin_tgw_1,3,szse_3
+,,SendNewOrder,5,OMS send NewOrder,Send,N,szse_bin_oms_1,100101,szse_100101
+,,ReceiveNewOrder,5,TGW receive NewOrder,Receive,Y,szse_bin_tgw_1,100101,szse_100101
+,,SendExecutionConfirm,5,TGW send ExecutionConfirm,Send,N,szse_bin_tgw_1,200102,szse_200102
+,,ReceiveExecutionConfirm,5,OMS receive ExecutionConfirm,Receive,Y,szse_bin_oms_1,200102,szse_200102

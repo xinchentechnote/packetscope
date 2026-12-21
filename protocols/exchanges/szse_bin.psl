@@ -1,0 +1,108 @@
+// fin-proto szse/binary/szse_bin_v1.29.pdsl，与 gt-auto 固定版本对齐。
+// 仅覆盖登录、平台状态、心跳、委托与确认。金额及数量均为线上原始整数。
+// 两种业务报文仅支持 ApplID = "010"。
+protocol SZSE_BIN v1.29.0 {
+    transport tcp;
+    endian big;
+
+    framing header_calc {
+        header_len 8;
+        total = BodyLength + 12;
+        max_len 1048576;
+    }
+
+    header {
+        u32 MsgType;
+        u32 BodyLength;
+    }
+
+    dispatch MsgType {
+        1 => Logon;
+        6 => PlatformStateInfo;
+        3 => Heartbeat;
+        100101 => NewOrder;
+        200102 => ExecutionConfirm;
+        default => raw;
+    }
+
+    struct Extend010 {
+        i64 StopPx;
+        i64 MinQty;
+        u16 MaxPriceLevels;
+        char[1] TimeInForce : pad_right(' ');
+        char[1] CashMargin : pad_right(' ');
+    }
+
+    message Logon {
+        char[20] SenderCompID : pad_right(' ');
+        char[20] TargetCompID : pad_right(' ');
+        i32 HeartBtint;
+        skip 16 `口令不导出`;
+        char[32] DefaultApplVerID : pad_right(' ');
+        checksum u32 Checksum : "SZSE_BIN";
+    }
+
+    message PlatformStateInfo {
+        u16 PlatformID;
+        u16 PlatformState;
+        checksum u32 Checksum : "SZSE_BIN";
+    }
+
+    message Heartbeat {
+        checksum u32 Checksum : "SZSE_BIN";
+    }
+
+    message NewOrder {
+        char[3] ApplID : equals("010");
+        char[6] SubmittingPBUID : pad_right(' ');
+        char[8] SecurityID : pad_right(' ');
+        char[4] SecurityIDSource : pad_right(' ');
+        u16 OwnerType;
+        char[2] ClearingFirm : pad_right(' ');
+        i64 TransactTime;
+        char[8] UserInfo : pad_right(' ');
+        char[10] ClOrdID : pad_right(' ');
+        char[12] AccountID : pad_right(' ');
+        char[4] BranchID : pad_right(' ');
+        char[4] OrderRestrictions : pad_right(' ');
+        char[1] Side : pad_right(' ');
+        char[1] OrdType : pad_right(' ');
+        i64 OrderQty;
+        i64 Price;
+        Extend010 ApplExtend;
+        checksum u32 Checksum : "SZSE_BIN";
+    }
+
+    message ExecutionConfirm {
+        i32 PartitionNo;
+        i64 ReportIndex;
+        char[3] ApplID : equals("010");
+        char[6] ReportingPBUID : pad_right(' ');
+        char[6] SubmittingPBUID : pad_right(' ');
+        char[8] SecurityID : pad_right(' ');
+        char[4] SecurityIDSource : pad_right(' ');
+        u16 OwnerType;
+        char[2] ClearingFirm : pad_right(' ');
+        i64 TransactTime;
+        char[8] UserInfo : pad_right(' ');
+        char[16] OrderID : pad_right(' ');
+        char[10] ClOrdID : pad_right(' ');
+        char[10] QuoteMsgID : pad_right(' ');
+        char[10] OrigClOrdID : pad_right(' ');
+        char[16] ExecID : pad_right(' ');
+        char[1] ExecType : pad_right(' ');
+        char[1] OrdStatus : pad_right(' ');
+        u16 OrdRejReason;
+        i64 LeavesQty;
+        i64 CumQty;
+        char[1] Side : pad_right(' ');
+        char[1] OrdType : pad_right(' ');
+        i64 OrderQty;
+        i64 Price;
+        char[12] AccountID : pad_right(' ');
+        char[4] BranchID : pad_right(' ');
+        char[4] OrderRestrictions : pad_right(' ');
+        Extend010 ApplExtend;
+        checksum u32 Checksum : "SZSE_BIN";
+    }
+}

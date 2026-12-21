@@ -34,6 +34,8 @@ pub enum ChecksumKind {
     Crc32,
     Xor,
     Add,
+    ExchangeSum8,
+    Unsupported,
 }
 
 /// 单条指令。
@@ -59,6 +61,7 @@ pub enum Inst {
         name: String,
         len: u32,
         pad: Option<PadSpec>,
+        expected: Option<String>,
         display: DisplayHint,
     },
     /// 变长字符串：内联前缀时先产出 `<name>_len` 合成字段（D3）。
@@ -217,7 +220,8 @@ impl<'a> ProgramCompiler<'a> {
                     self.emit_struct_inline(s, &fname, out);
                 }
             }
-            FieldKind::FixStr { len, pad } => out.push(Inst::FixStr {
+            FieldKind::FixStr { len, pad, expected } => out.push(Inst::FixStr {
+                expected: expected.clone(),
                 name: f.name.to_string(),
                 len: *len,
                 pad: *pad,
@@ -245,13 +249,12 @@ impl<'a> ProgramCompiler<'a> {
                     .map(|b| (b.name.to_string(), b.width, b.display))
                     .collect(),
             }),
-            FieldKind::Checksum { algo, coverage } => {
-                // 宽度按根类型推断（checksum 声明里的 int type 在 parser 丢弃，
-                // IR 重建为 u16/u32 依据算法）；P4 以 u16 默认 + crc32 u32
-                let width = match algo {
-                    ChecksumAlgo::Crc32 => 4,
-                    _ => 2,
-                };
+            FieldKind::Checksum {
+                storage,
+                algo,
+                coverage,
+            } => {
+                let width = storage.width();
                 out.push(Inst::Checksum {
                     name: f.name.to_string(),
                     algo: checksum_kind(algo),
@@ -362,7 +365,8 @@ fn checksum_kind(a: &ChecksumAlgo) -> ChecksumKind {
         ChecksumAlgo::Crc32 => ChecksumKind::Crc32,
         ChecksumAlgo::Xor => ChecksumKind::Xor,
         ChecksumAlgo::Add => ChecksumKind::Add,
-        ChecksumAlgo::Custom(_) => ChecksumKind::Xor, // 自定义算法注册表 P6；占位
+        ChecksumAlgo::ExchangeSum8 => ChecksumKind::ExchangeSum8,
+        ChecksumAlgo::Custom(_) => ChecksumKind::Unsupported,
     }
 }
 

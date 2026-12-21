@@ -537,3 +537,103 @@ fn cli_diagnostic_limit_does_not_turn_an_incomplete_stream_into_success() {
     assert!(stats["stream_issues"].as_array().unwrap().is_empty());
     assert!(String::from_utf8_lossy(&result.stderr).contains("stream_issues=2"));
 }
+
+// Independent wire fixtures. These run in CI without gt-auto or capture privileges.
+fn exchange_frame(protocol: &str, code: u32, body: &[u8]) -> Vec<u8> {
+    let mut bytes = code.to_be_bytes().to_vec();
+    if protocol == "SSE_BIN" {
+        bytes.extend_from_slice(&0x0102030405060708_u64.to_be_bytes());
+    }
+    bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(body);
+    let sum = bytes.iter().map(|b| u32::from(*b)).sum::<u32>() % 256;
+    bytes.extend_from_slice(&sum.to_be_bytes());
+    bytes
+}
+
+#[test]
+fn exchange_frames_survive_split_header_body_and_coalesced_unknown() {
+    for (protocol, open, heartbeat, head) in [("SSE_BIN", 209, 33, 16), ("SZSE_BIN", 6, 3, 8)] {
+        let state = exchange_frame(protocol, open, &[0, 1, 0, 2]);
+        let unknown = exchange_frame(protocol, 987654, b"opaque");
+        let empty = exchange_frame(protocol, heartbeat, &[]);
+        let bytes = [&state[..], &unknown, &empty].concat();
+        let frames = streams::client_segments(&[
+            (0, &bytes[..3]),
+            (3, &bytes[3..head + 1]),
+            ((head + 1) as u32, &bytes[head + 1..]),
+        ]);
+        let rows = run(frames, &["analyze", "-p", protocol]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["source_spans"].as_array().unwrap().len(), 3);
+        assert_eq!(rows[0]["message_type"], open);
+        assert_eq!(rows[0]["frame_len"], state.len());
+        assert_eq!(rows[1]["type_name"], "Unknown");
+        assert_eq!(
+            rows[1]["fields"].as_array().unwrap().last().unwrap()["name"],
+            "payload"
+        );
+        assert_eq!(rows[2]["type_name"], "Heartbeat");
+        assert_eq!(rows[2]["stream_offset"], state.len() + unknown.len());
+        assert_eq!(rows[2]["frame_len"], head + 4);
+    }
+}
+
+#[test]
+fn exchange_rejects_corrupt_checksum_truncation_and_oversize() {
+    for (protocol, heartbeat, head) in [("SSE_BIN", 33, 16), ("SZSE_BIN", 3, 8)] {
+        let args = ["analyze", "-p", protocol];
+        let mut frame = exchange_frame(protocol, heartbeat, &[]);
+        // Corrupt only the high byte. Comparing just the low byte would accept this.
+        frame[head] = 1;
+        let out = invoke(streams::client_segments(&[(0, &frame)]), &args, 2);
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(row["status"], "partial");
+        let tail = row["fields"].as_array().unwrap().last().unwrap();
+        assert_eq!(tail["status"], "checksum-mismatch");
+        assert_eq!(tail["offset"], head);
+        assert_eq!(tail["length"], 4);
+
+        frame.pop();
+        let out = invoke(streams::client_segments(&[(0, &frame)]), &args, 2);
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("expected={}", head + 4)));
+        frame[head - 4..head].fill(0xff);
+        let out = invoke(streams::client_segments(&[(0, &frame[..head])]), &args, 2);
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn szse_010_extension_is_bounded_and_checked_by_appl_id() {
+    for (code, len, appl) in [(100101, 109, 0), (200102, 199, 12)] {
+        let mut body = vec![b' '; len];
+        body[appl..appl + 3].copy_from_slice(b"010");
+        body[len - 20..len - 12].copy_from_slice(&(-12345_i64).to_be_bytes());
+        let good = exchange_frame("SZSE_BIN", code, &body);
+        let args = ["analyze", "-p", "SZSE_BIN"];
+        let rows = run(streams::client_segments(&[(0, &good)]), &args);
+        let ext = rows[0]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "ApplExtend")
+            .unwrap();
+        assert_eq!(ext["length"], 20);
+        assert_eq!(ext["offset"], len + 8 - 20);
+        assert_eq!(ext["children"][0]["value"], -12345);
+
+        body[appl..appl + 3].copy_from_slice(b"020");
+        let other = exchange_frame("SZSE_BIN", code, &body);
+        let out = invoke(streams::client_segments(&[(0, &other)]), &args, 2);
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(row["status"], "partial");
+        let fields = row["fields"].as_array().unwrap();
+        assert!(
+            fields
+                .iter()
+                .any(|f| f["name"] == "ApplID" && f["status"] == "invalid")
+        );
+        assert_eq!(fields.last().unwrap()["status"], "ok");
+    }
+}

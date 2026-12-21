@@ -124,7 +124,11 @@ pub enum FieldKind {
         endian: Option<Endian>,
     },
     /// 定长字符串（`char[n]`），可声明填充。
-    FixStr { len: u32, pad: Option<PadSpec> },
+    FixStr {
+        len: u32,
+        pad: Option<PadSpec>,
+        expected: Option<String>,
+    },
     /// 变长字符串（`string : len(...)`），长度来源由 `len` 声明。
     VarStr { len: LenSource },
     /// NUL 结尾字符串（`zstring : max(n)`）；`max_len` 为无 NUL 时的扫描卫兵。
@@ -145,6 +149,7 @@ pub enum FieldKind {
     Nested { struct_name: String },
     /// 校验和字段（coverage 声明覆盖区间，Phase 4 计算并比对）。
     Checksum {
+        storage: ScalarType,
         algo: ChecksumAlgo,
         coverage: Coverage,
     },
@@ -315,13 +320,15 @@ pub enum ConstraintExpr {
     OneOf(Vec<u64>),
 }
 
-/// 校验和算法（SSE_BIN / SZSE_BIN 等专有算法经 `Custom` 注册，语义对齐 fin-proto-rs）。
+/// 校验和算法。交易协议使用 fin-proto 中的算法名。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChecksumAlgo {
     Crc16,
     Crc32,
     Xor,
     Add,
+    /// 字节累加模 256（SSE_BIN / SZSE_BIN）。
+    ExchangeSum8,
     Custom(String),
 }
 

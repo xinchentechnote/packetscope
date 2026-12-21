@@ -378,6 +378,25 @@ mod tests {
     }
 
     #[test]
+    fn checksum_storage_width_is_independent_of_algorithm() {
+        let src = "protocol T v1.0.0 { transport tcp; endian big; framing fixed { len 7; }
+            message M { u16 data; checksum u8 parity : xor; checksum u32 sum : add; }
+        }";
+        let analyzer = SchemaAnalyzer::new(Arc::new(packet_dsl::parse_validated(src).unwrap()));
+        let tree = analyzer
+            .parse_detail(&framed(Bytes::from_static(&[255, 1, 254, 0, 0, 1, 254])))
+            .unwrap();
+        assert_eq!(tree.fields[1].length, 1);
+        assert_eq!(tree.fields[2].offset, 3);
+        assert_eq!(tree.fields[2].length, 4);
+        assert!(
+            tree.fields
+                .iter()
+                .all(|f| f.status == packet_model::FieldStatus::Ok)
+        );
+    }
+
+    #[test]
     fn invalid_checksum_range_retains_diagnostic() {
         let src = "protocol T v1.0.0 { transport tcp; framing fixed { len 2; }
             message M { checksum u16 sum : add, over(5); }

@@ -135,6 +135,23 @@ python3 scripts/check-live.py target/release/packetscope
 python3 scripts/package.py target/release/packetscope packetscope-local --out target/dist
 ```
 
+### 沪深 Binary 抓包验证
+
+[SSE_BIN v0.57.0](protocols/exchanges/sse_bin.psl) 和 [SZSE_BIN v1.29.0](protocols/exchanges/szse_bin.psl) 覆盖登录、平台状态、心跳、委托和确认。深市委托与确认限 `ApplID=010`。每个市场的 CSV 流程、报文数据和 TOML 配置都在本工程维护。脚本使用相邻的 gt-auto 仓库在本机回环发包，步骤与边界见[测试方案和 DSL 设计](docs/exchange-capture.md)。
+
+| 市场 | 流程 CSV | gt-auto 配置 | 直接运行地址 |
+| --- | --- | --- | --- |
+| 沪市 | [sse_test_case.csv](tests/gt-auto/sse/sse_test_case.csv) | [gw-auto-sse.toml](tests/gt-auto/sse/gw-auto-sse.toml) | `[::1]:9002` |
+| 深市 | [szse_test_case.csv](tests/gt-auto/szse/szse_test_case.csv) | [gw-auto-szse.toml](tests/gt-auto/szse/gw-auto-szse.toml) | `[::1]:9003` |
+
+在 macOS 访达中双击 [run-exchanges.command](scripts/run-exchanges.command)，或从工程根目录执行以下命令。脚本自动构建 PacketScope 与 gt-auto，依次验证两市。每次先启动回环抓包，等抓包就绪后再发包，完成后自动停止抓包、分析并打印结果目录。仅替换 TOML 运行副本中的端口。
+
+```bash
+./scripts/run-exchanges.command
+```
+
+每个市场抓包结束后，终端会逐条显示 PSL 解码结果，包括收发方向、消息类型、来源包、业务字段和校验状态。相同内容保存在该市场输出目录的 `messages.txt` 中。追加 `--market sse` 或 `--market szse` 可单独运行一个市场。gt-auto 放在其他位置时用 `--gt-auto <源码目录>` 指定。
+
 ### Workspace 结构
 
 | crate | 职责 |

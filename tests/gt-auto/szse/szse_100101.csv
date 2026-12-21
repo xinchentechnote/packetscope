@@ -1,0 +1,3 @@
+StepId,ClOrdID,Price,OrderQty,Side,OrdType,OwnerType,UserInfo,BranchID,TransactTime,ApplID,SecurityID,SecurityIDSource,AccountID,SubmittingPBUID,OrderRestrictions
+SendNewOrder,PS00001234,123456,78900,1,2,1,test,B001,20250102101530123,010,000001,102,A001,PBU001,1
+ReceiveNewOrder,PS00001234,123456,78900,1,2,1,test,B001,20250102101530123,010,000001,102,A001,PBU001,1

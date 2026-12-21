@@ -122,6 +122,7 @@ fn trader_covers_length_prefix_excludes_header() {
         FieldKind::Checksum {
             algo: ChecksumAlgo::Crc16,
             coverage: Coverage::From(0),
+            ..
         }
     ));
 }

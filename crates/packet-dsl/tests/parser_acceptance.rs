@@ -265,3 +265,19 @@ fn header_calc_rejects_dynamic_or_inconsistent_layout() {
         assert!(packet_dsl::parse_validated(&src).is_err());
     }
 }
+
+#[test]
+fn exchange_algorithm_and_fixed_string_constraints_are_checked() {
+    for declaration in [
+        r#"checksum u32 sum : "SZSE_BNI";"#,
+        r#"checksum u16 sum : "SSE_BIN";"#,
+        r#"checksum u32 sum : "SZSE_BIN", over(8);"#,
+        r#"u32 n : equals("010");"#,
+        r#"char[2] id : equals("010");"#,
+    ] {
+        let src = format!(
+            "protocol T v1.0.0 {{ transport tcp; endian big; framing fixed {{ len 8; }} message M {{ {declaration} }} }}"
+        );
+        assert!(packet_dsl::parse_validated(&src).is_err(), "{declaration}");
+    }
+}

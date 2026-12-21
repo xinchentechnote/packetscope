@@ -163,6 +163,7 @@ fn run_range(
                 name,
                 len,
                 pad,
+                expected,
                 display,
             } => {
                 let l = *len as usize;
@@ -170,7 +171,14 @@ fn run_range(
                     record_truncated(ctx, name, ctx.offset, l);
                     return Err(truncated_failure(ctx));
                 };
-                let value = FieldValue::Str(strip_pad(raw, *pad));
+                let text = strip_pad(raw, *pad);
+                let status = match expected {
+                    Some(s) if *s != text => {
+                        FieldStatus::Invalid(format!("期望字符串 {s:?}").into())
+                    }
+                    _ => FieldStatus::Ok,
+                };
+                let value = FieldValue::Str(text);
                 let (off, path) = (ctx.offset, ctx.path_of(name));
                 ctx.fields.push(DecodedField {
                     name: SmolStr::from(name.as_str()),
@@ -179,7 +187,7 @@ fn run_range(
                     offset: off,
                     length: l as u32,
                     endian: None,
-                    status: FieldStatus::Ok,
+                    status,
                     raw: frame_slice(ctx.frame, off, l),
                     display: *display,
                     children: Vec::new(),
@@ -345,13 +353,19 @@ fn run_range(
                     Coverage::Between { start, end } => (*start, *end),
                 };
                 let status = match ctx.frame.get(start as usize..end as usize) {
-                    Some(bytes) if end <= ctx.offset => {
-                        if expected.as_u64() == Some(compute_checksum(*algo, bytes)) {
-                            FieldStatus::Ok
-                        } else {
+                    Some(bytes) if end <= ctx.offset => match compute_checksum(*algo, bytes) {
+                        None => FieldStatus::Invalid("未注册校验和算法".into()),
+                        Some(sum) if expected.as_u64() != Some(sum) => {
                             FieldStatus::ChecksumMismatch
                         }
-                    }
+                        Some(_)
+                            if *algo == ChecksumKind::ExchangeSum8
+                                && ctx.offset as usize + w != ctx.frame.len() =>
+                        {
+                            FieldStatus::Invalid("交易协议校验字段后存在多余字节".into())
+                        }
+                        Some(_) => FieldStatus::Ok,
+                    },
                     _ => FieldStatus::Invalid(
                         format!("校验区间 [{start},{end}) 超出字段前的数据范围").into(),
                     ),
@@ -476,6 +490,7 @@ fn run_range(
                     field: field_name.clone(),
                     name: name.clone(),
                     start: ctx.fields.len(),
+                    offset: ctx.offset,
                     parent: std::mem::take(&mut ctx.scalars),
                 });
                 ctx.path.push(field_name.clone());
@@ -485,6 +500,7 @@ fn run_range(
                     field,
                     name: gname,
                     start,
+                    offset,
                     mut parent,
                 }) = ctx.scopes.pop()
                 {
@@ -494,16 +510,17 @@ fn run_range(
                     ctx.scalars = parent;
                     let children: Vec<DecodedField> = ctx.fields.drain(start..).collect();
                     ctx.path.pop();
-                    if let Some(first) = children.first() {
+                    if !children.is_empty() {
+                        let length = ctx.offset - offset;
                         ctx.fields.push(DecodedField {
                             name: SmolStr::from(gname.as_str()),
                             path: ctx.path_of(&field),
                             value: FieldValue::Null,
-                            offset: first.offset,
-                            length: 0,
+                            offset,
+                            length,
                             endian: None,
                             status: FieldStatus::Ok,
-                            raw: Bytes::new(),
+                            raw: frame_slice(ctx.frame, offset, length as usize),
                             display: DisplayHint::Auto,
                             children,
                         });
@@ -520,6 +537,7 @@ struct GroupScope {
     field: String,
     name: String,
     start: usize,
+    offset: u32,
     parent: BTreeMap<String, u64>,
 }
 
@@ -728,9 +746,11 @@ fn eval_int(e: &IntExpr, ctx: &Ctx) -> Option<u64> {
     }
 }
 
-/// 校验和计算（内建四种；Custom 注册表 P6）。
-fn compute_checksum(kind: ChecksumKind, data: &[u8]) -> u64 {
-    match kind {
+/// 校验和计算。
+fn compute_checksum(kind: ChecksumKind, data: &[u8]) -> Option<u64> {
+    Some(match kind {
+        ChecksumKind::ExchangeSum8 => u64::from(data.iter().copied().fold(0u8, u8::wrapping_add)),
+        ChecksumKind::Unsupported => return None,
         ChecksumKind::Xor => data.iter().fold(0u8, |acc, b| acc ^ b) as u64,
         ChecksumKind::Add => {
             data.iter()
@@ -739,7 +759,7 @@ fn compute_checksum(kind: ChecksumKind, data: &[u8]) -> u64 {
         }
         ChecksumKind::Crc16 => crc16_reflect(data),
         ChecksumKind::Crc32 => crc32(data) as u64,
-    }
+    })
 }
 
 /// CRC-16/IBM（反射，poly 0xA001，init 0）。

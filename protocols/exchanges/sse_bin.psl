@@ -1,0 +1,99 @@
+// fin-proto sse/binary/sse_bin_v0.57.pdsl，与 gt-auto 固定版本对齐。
+// 仅覆盖登录、平台状态、心跳、委托与确认。金额及数量均为线上原始整数。
+protocol SSE_BIN v0.57.0 {
+    transport tcp;
+    endian big;
+
+    framing header_calc {
+        header_len 16;
+        total = MsgBodyLen + 20;
+        max_len 1048576;
+    }
+
+    header {
+        u32 MsgType;
+        u64 MsgSeqNum;
+        u32 MsgBodyLen;
+    }
+
+    dispatch MsgType {
+        40 => Logon;
+        209 => PlatformState;
+        33 => Heartbeat;
+        58 => NewOrderSingle;
+        32 => Confirm;
+        default => raw;
+    }
+
+    message Logon {
+        char[32] SenderCompID : pad_right(' ');
+        char[32] TargetCompID : pad_right(' ');
+        u16 HeartBtInt;
+        char[8] PrtclVersion : pad_right(' ');
+        u32 TradeDate;
+        u32 QSize;
+        checksum u32 Checksum : "SSE_BIN";
+    }
+
+    message PlatformState {
+        u16 PlatformID;
+        u16 PlatformState;
+        checksum u32 Checksum : "SSE_BIN";
+    }
+
+    message Heartbeat {
+        checksum u32 Checksum : "SSE_BIN";
+    }
+
+    message NewOrderSingle {
+        u32 BizID;
+        char[8] BizPbu : pad_right(' ');
+        char[10] ClOrdID : pad_right(' ');
+        char[12] SecurityID : pad_right(' ');
+        char[13] Account : pad_right(' ');
+        u8 OwnerType;
+        char[1] Side : pad_right(' ');
+        i64 Price;
+        i64 OrderQty;
+        char[1] OrdType : pad_right(' ');
+        char[1] TimeInForce : pad_right(' ');
+        u64 TransactTime;
+        char[2] CreditTag : pad_right(' ');
+        char[8] ClearingFirm : pad_right(' ');
+        char[8] BranchID : pad_right(' ');
+        char[32] UserInfo : pad_right(' ');
+        checksum u32 Checksum : "SSE_BIN";
+    }
+
+    message Confirm {
+        char[8] Pbu : pad_right(' ');
+        u32 SetID;
+        u64 ReportIndex;
+        u32 BizID;
+        char[1] ExecType : pad_right(' ');
+        char[8] BizPbu : pad_right(' ');
+        char[10] ClOrdID : pad_right(' ');
+        char[12] SecurityID : pad_right(' ');
+        char[13] Account : pad_right(' ');
+        u8 OwnerType;
+        char[1] Side : pad_right(' ');
+        i64 Price;
+        i64 OrderQty;
+        i64 LeavesQty;
+        i64 CxlQty;
+        char[1] OrdType : pad_right(' ');
+        char[1] TimeInForce : pad_right(' ');
+        char[1] OrdStatus : pad_right(' ');
+        char[2] CreditTag : pad_right(' ');
+        char[10] OrigClOrdID : pad_right(' ');
+        char[8] ClearingFirm : pad_right(' ');
+        char[8] BranchID : pad_right(' ');
+        u32 OrdRejReason;
+        char[16] OrdCnfmID : pad_right(' ');
+        char[16] OrigOrdCnfmID : pad_right(' ');
+        u32 TradeDate;
+        u64 TransactTime;
+        char[32] UserInfo : pad_right(' ');
+        checksum u32 Checksum : "SSE_BIN";
+    }
+}

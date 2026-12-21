@@ -5,8 +5,8 @@
 //! 「Schema 本身错了」这类问题。
 
 use crate::schema::{
-    CondExpr, DslError, FieldDef, FieldKind, IntExpr, LenSource, ProtocolSchema, ScalarType,
-    StructDef, Transport,
+    ChecksumAlgo, CondExpr, Coverage, DslError, FieldDef, FieldKind, IntExpr, LenSource,
+    ProtocolSchema, ScalarType, StructDef, Transport,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -354,8 +354,24 @@ fn validate_field_kind(
             }
             Ok(())
         }
-        FieldKind::Checksum { coverage, .. } => {
-            if let crate::schema::Coverage::Between { start, end } = coverage
+        FieldKind::Checksum {
+            storage,
+            algo,
+            coverage,
+        } => {
+            if *algo == ChecksumAlgo::ExchangeSum8
+                && (*storage != ScalarType::U32
+                    || *coverage != Coverage::All
+                    || schema.default_endian != packet_model::Endian::Big)
+            {
+                return invalid(format!(
+                    "checksum '{field_name}' 交易协议要求大端 u32 并覆盖整个头部和消息体"
+                ));
+            }
+            if let ChecksumAlgo::Custom(name) = algo {
+                return invalid(format!("checksum '{field_name}' 未注册算法 {name}"));
+            }
+            if let Coverage::Between { start, end } = coverage
                 && end < start
             {
                 return Err(DslError::Validation {
@@ -380,7 +396,7 @@ pub fn static_field_len(schema: &ProtocolSchema, f: &FieldDef) -> Option<u32> {
         FieldKind::FixStr { len, .. } => Some(*len),
         FieldKind::ZStr { .. } | FieldKind::VarStr { .. } => None,
         FieldKind::Bits { container, .. } => Some(u32::from(container.width())),
-        FieldKind::Checksum { .. } => None, // 宽度由 int type 决定——P4 简化：不定长
+        FieldKind::Checksum { storage, .. } => Some(u32::from(storage.width())),
         FieldKind::Pad { len } | FieldKind::Skip { len } => Some(*len),
         FieldKind::Repeat { .. } => None,
         FieldKind::Nested { .. } => None,

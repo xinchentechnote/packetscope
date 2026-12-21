@@ -726,7 +726,7 @@ impl Parser {
             }
             Tok::Ident(ref kw) if kw == "checksum" => {
                 self.advance();
-                let _ft = self.parse_int_type()?;
+                let storage = self.parse_int_type()?;
                 let (name, _, _) = self.expect_ident()?;
                 self.expect(&Tok::Colon, "':'")?;
                 let (algo, coverage) = self.parse_checksum_spec()?;
@@ -735,7 +735,11 @@ impl Parser {
                 self.expect(&Tok::Semicolon, "';'")?;
                 Ok(FieldDef {
                     name: SmolStr::new(name),
-                    kind: FieldKind::Checksum { algo, coverage },
+                    kind: FieldKind::Checksum {
+                        storage,
+                        algo,
+                        coverage,
+                    },
                     display: attrs.display,
                     constraint: None,
                     when: attrs.when,
@@ -874,13 +878,14 @@ impl Parser {
                 self.expect(&Tok::RBracket, "']'")?;
                 let (name, _, _) = self.expect_ident()?;
                 let doc = self.take_doc()?;
-                let attrs = self.parse_attrs()?;
+                let attrs = self.parse_attrs_with_fixed_len(Some(n))?;
                 self.expect(&Tok::Semicolon, "';'")?;
                 Ok(FieldDef {
                     name: SmolStr::new(name),
                     kind: FieldKind::FixStr {
                         len: n,
                         pad: attrs.pad_spec,
+                        expected: attrs.expected,
                     },
                     display: attrs.display,
                     constraint: attrs.constraint,
@@ -967,6 +972,11 @@ impl Parser {
             Tok::Ident(ref s) if s == "crc32" => ChecksumAlgo::Crc32,
             Tok::Ident(ref s) if s == "xor" => ChecksumAlgo::Xor,
             Tok::Ident(ref s) if s == "add" => ChecksumAlgo::Add,
+            Tok::Str(s)
+                if s.eq_ignore_ascii_case("SSE_BIN") || s.eq_ignore_ascii_case("SZSE_BIN") =>
+            {
+                ChecksumAlgo::ExchangeSum8
+            }
             Tok::Str(s) => ChecksumAlgo::Custom(s),
             other => {
                 return Err(DslError::Parse {
@@ -1001,7 +1011,11 @@ impl Parser {
                 self.expect(&Tok::LBracket, "'['")?;
                 let n = self.expect_num()? as u32;
                 self.expect(&Tok::RBracket, "']'")?;
-                Ok(FieldKind::FixStr { len: n, pad: None })
+                Ok(FieldKind::FixStr {
+                    len: n,
+                    pad: None,
+                    expected: None,
+                })
             }
             Tok::Ident(ref s) if s == "string" => Ok(FieldKind::VarStr {
                 len: LenSource::Prefix {
@@ -1024,6 +1038,13 @@ impl Parser {
     // ── 属性 ────────────────────────────────────────────────────────
 
     fn parse_attrs(&mut self) -> Result<FieldAttrs, DslError> {
+        self.parse_attrs_with_fixed_len(None)
+    }
+
+    fn parse_attrs_with_fixed_len(
+        &mut self,
+        fixed_len: Option<u32>,
+    ) -> Result<FieldAttrs, DslError> {
         let mut out = FieldAttrs::default();
         if !self.eat(&Tok::Colon) {
             return Ok(out);
@@ -1062,6 +1083,20 @@ impl Parser {
                         });
                     }
                     out.constraint = Some(ConstraintExpr::Range { lo, hi });
+                }
+                "equals" => {
+                    let Some(len) = fixed_len else {
+                        return self.err("equals 仅适用于 char[n]");
+                    };
+                    self.expect(&Tok::LParen, "'('")?;
+                    let Tok::Str(expected) = self.advance().tok else {
+                        return self.err("equals 需要字符串字面量");
+                    };
+                    self.expect(&Tok::RParen, "')'")?;
+                    if expected.len() > len as usize || out.expected.is_some() {
+                        return self.err("equals 字符串超出字段长度或重复声明");
+                    }
+                    out.expected = Some(expected);
                 }
                 "pad_left" | "pad_right" => {
                     let is_left = attr == "pad_left";
@@ -1108,7 +1143,7 @@ impl Parser {
                         line,
                         col,
                         message: format!(
-                            "未知属性 '{other}'（合法：len/count/scale/range/pad_left/pad_right/hex/ascii/endian/max/when/msb_first/lsb_first）"
+                            "未知属性 '{other}'（合法：len/count/scale/range/equals/pad_left/pad_right/hex/ascii/endian/max/when/msb_first/lsb_first）"
                         ),
                     });
                 }
@@ -1271,6 +1306,7 @@ struct FieldAttrs {
     display: DisplayHint,
     constraint: Option<ConstraintExpr>,
     pad_spec: Option<PadSpec>,
+    expected: Option<String>,
     endian: Option<Endian>,
     zstr_max: Option<u32>,
     when: Option<CondExpr>,
@@ -1285,6 +1321,7 @@ impl Default for FieldAttrs {
             display: DisplayHint::Auto,
             constraint: None,
             pad_spec: None,
+            expected: None,
             endian: None,
             zstr_max: None,
             when: None,

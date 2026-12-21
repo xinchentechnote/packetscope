@@ -26,7 +26,7 @@
 | 十进制 | `[0-9]+` | `9001` |
 | 十六进制 | `0x[0-9a-fA-F]+` | `0x1001` |
 | 字符字面量 | `'X'`（含 `'\n' '\r' '\t' '\\'\'''`） | `'B'` |
-| 字符串 | `"..."`，转义 `\xNN \n \r \t \\ \"`（仅 framing pattern / custom impl id） | `"\x1E"` |
+| 字符串 | `"..."`，转义 `\xNN \n \r \t \\ \"`（用于分帧、算法名和字符串约束） | `"\x1E"` |
 | 字段文档 | `` `任意文本（可含中文）` ``，尾随于字段 | `` `证券代码` `` |
 | 行注释 | `// ...` 到行尾 | — |
 | 运算符 | `== != > >= < <= && \|\| + * .. => =` | — |
@@ -76,12 +76,13 @@ value_list    ::= value ( "," value )* ;
 value         ::= ( DEC | HEX | CHAR ) [ ".." ( DEC | HEX | CHAR ) ] ;   (* .. 为闭区间 *)
 
 /* ── 字段（按首 token 分派，LL(2)）────────────────────── */
-field_def     ::= scalar_field | enum_or_struct_ref | string_field | zstr_field
+field_def     ::= scalar_field | fixed_string_field | enum_or_struct_ref | string_field | zstr_field
                 | bits_field | checksum_field | pad_field | skip_field
                 | repeat_field | inline_object ;
 
 /* doc（反引号）紧贴字段名，先于属性 —— 与 PacketDSL 习惯一致 */
 scalar_field     ::= int_type IDENT doc? attrs? ";" ;
+fixed_string_field ::= "char" "[" DEC "]" IDENT doc? attrs? ";" ;
 enum_or_struct_ref::= IDENT IDENT attrs? doc? ";" ;            (* 类型名在前：Side side; *)
 inline_object    ::= IDENT IDENT? attrs? doc? "{" field_def* "}" ;  (* 内联对象，块结尾无分号 *)
 string_field     ::= "string" IDENT attrs? doc? ";" ;           (* 长度来源必须由 len(...) 给出 *)
@@ -101,7 +102,7 @@ repeat_elem      ::= int_type | "char" "[" DEC "]" | "string" | "zstring" | IDEN
 /* 属性列表跟在 doc 之后（checksum 字段的 algo 占用冒号位，doc 尾随） */
 attrs     ::= ":" attr ( "," attr )* ;
 attr      ::= IDENT [ "(" args ")" ] ;
-/* 标准属性：len(*) count(*) scale(N) range(lo,hi) pad_left(c) pad_right(c)
+/* 标准属性：len(*) count(*) scale(N) range(lo,hi) equals(STRING) pad_left(c) pad_right(c)
             hex ascii endian(big|little) max(N) when(cond) over(N)
             msb_first lsb_first */
 
@@ -173,9 +174,12 @@ bits u8 flags {
 
 ```text
 checksum u16 crc : crc16;                       // 覆盖 [0, 本字段偏移)
-checksum u16 crc : crc32, over(12);             // 覆盖 [12, 本字段偏移)
-checksum u16 crc : "szse_bin";                  // 注册的自定义算法
+checksum u32 crc : crc32, over(12);             // 覆盖 [12, 本字段偏移)
+checksum u32 Checksum : "SSE_BIN";              // 帧末的四字节字段
+checksum u32 Checksum : "SZSE_BIN";             // 与 SSE_BIN 使用同一算法
 ```
+
+声明的整数类型决定存储宽度。引号中的 `SSE_BIN` 与 `SZSE_BIN` 忽略 ASCII 大小写，要求大端 u32、完整前缀覆盖和帧末位置。头与体的字节和取低 8 位，与整个 u32 比较。`add` 保留低 16 位。未注册的算法名会导致校验失败。
 
 解析时计算并比对，不匹配 → `FieldStatus::ChecksumMismatch`（不中断解析）。
 
@@ -193,6 +197,7 @@ message M { Side side; SessionInfo session; }    // 枚举/结构引用同形：
 | `scale(N)` | 整数标量 | 定点展示 N 位小数（N13(4) 价格） |
 | `range(lo, hi)` | 标量 | 越界 → `FieldStatus::Invalid`（不中断） |
 | `hex` / `ascii` | 标量/字符串 | DisplayHint 覆盖 |
+| `equals("010")` | `char[n]` | 剥离声明的填充后精确匹配字符串。失配标记为 Invalid，保留字段值 |
 | `pad_left(c)` / `pad_right(c)` | `char[n]` | 填充声明（解码时剥离，GUI 显示原始+剥离值） |
 | `endian(big\|little)` | 整数标量 | 覆盖协议默认字节序 |
 | `max(N)` | `zstring` | 无 NUL 时的扫描上限卫兵（防 fuzz 内存放大） |
@@ -240,7 +245,7 @@ message M { Side side; SessionInfo session; }    // 枚举/结构引用同形：
 | `options { StringPreFixLenType = u32 }` | 每个 `string` 字段落为 `: len(u32)` | importer 展开 |
 | `options { RepeatPreFixSizeType = u32 }` | `repeat ... : count(u32)` | 前缀落为合成字段 |
 | `@lengthOf(X)`（标注在长度字段上） | `string X : len(该字段名)` | 信息移到消费者侧 |
-| `@calculatedFrom("crc32(...)")` | `checksum u16 crc : crc32;` | 算法名映射注册表 |
+| `@calculatedFrom("crc32(...)")` | `checksum u32 crc : crc32;` | 算法名映射注册表 |
 | `@leftPad('0') / @rightPad(' ')` | `: pad_left('0') / pad_right(' ')` | — |
 | 内联对象 `SubOrder { ... }` | 内联对象（自动提升 struct） | — |
 | `repeat string ExtraInfo` | `repeat string extra_info : count(前缀)` | — |
