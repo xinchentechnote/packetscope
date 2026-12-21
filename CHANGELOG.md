@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+## [v0.2.0] — 2026-12-21
+
+PacketScope 现在能在抓包过程中显示业务字段，并将每条消息写入 JSON Lines。发行包附带合成的 TCP 拆包、粘包样例。在解压目录运行以下命令，可看到两条解析成功的 `SimpleMessage`。
+
+```bash
+./packetscope analyze -i protocols/examples/chat.pcap -p CHAT
+```
+
+### 实时解析与沪深联调
+
+- `capture --psl` 接受协议文件路径或协议名。用 `--format text --show-fields` 查看字段，`--jsonl` 逐条写入消息，`-o` 保存原始 PCAP。两个输出文件均会覆盖同名目标。
+- 新增 SSE_BIN v0.57.0 和 SZSE_BIN v1.29.0，已在 gt-auto 回环模拟中验证登录、平台状态、心跳、委托和确认。深市委托与确认仅覆盖 `ApplID=010`。详见[验证范围与用例](https://github.com/xinchentechnote/packetscope/blob/v0.2.0/docs/exchange-capture.md)。
+- 发布包包含可直接运行的离线样例、PSL、使用文档和模拟用例。macOS 和 Linux 支持实时采集，Windows 预编译包仅提供离线功能。完整联调脚本在源码仓库中。
+
 ### 字段追溯与资源控制
 
 - `analyze --format json` 默认边读边写。使用 `--retain-all` 可先保留完整会话。文件输出保持临时写入与原子替换，stdout 可能在输入报错前已写出一部分记录。

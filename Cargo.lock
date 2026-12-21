@@ -2738,7 +2738,7 @@ dependencies = [
 
 [[package]]
 name = "packet-capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "packet-fixtures",
@@ -2750,7 +2750,7 @@ dependencies = [
 
 [[package]]
 name = "packet-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2767,7 +2767,7 @@ dependencies = [
 
 [[package]]
 name = "packet-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "packet-capture",
@@ -2790,7 +2790,7 @@ dependencies = [
 
 [[package]]
 name = "packet-decode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "criterion",
@@ -2802,7 +2802,7 @@ dependencies = [
 
 [[package]]
 name = "packet-dsl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "packet-framing",
@@ -2813,7 +2813,7 @@ dependencies = [
 
 [[package]]
 name = "packet-filter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "packet-decode",
  "packet-model",
@@ -2822,14 +2822,14 @@ dependencies = [
 
 [[package]]
 name = "packet-fixtures"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "packet-model",
 ]
 
 [[package]]
 name = "packet-flow"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "packet-decode",
@@ -2841,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "packet-framing"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "packet-model",
@@ -2852,14 +2852,14 @@ dependencies = [
 
 [[package]]
 name = "packet-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
 ]
 
 [[package]]
 name = "packet-integration"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "packet-capture",
@@ -2872,7 +2872,7 @@ dependencies = [
 
 [[package]]
 name = "packet-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "smol_str 0.3.7",
@@ -2880,7 +2880,7 @@ dependencies = [
 
 [[package]]
 name = "packet-parser"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "criterion",
@@ -2893,7 +2893,7 @@ dependencies = [
 
 [[package]]
 name = "packet-reassembly"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "criterion",
@@ -2903,7 +2903,7 @@ dependencies = [
 
 [[package]]
 name = "packet-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "packet-model",
