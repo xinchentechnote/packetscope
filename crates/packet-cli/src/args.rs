@@ -3,12 +3,12 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
-/// 基于 Rust + PCAP + DSL 的可视化网络协议分析器。
+/// 通过 PSL 解析自定义二进制协议的命令行工具。
 #[derive(Debug, Parser)]
 #[command(
     name = "packetscope",
     version,
-    about = "可视化网络协议分析器：抓包 / TCP 流重组 / DSL 协议解析",
+    about = "自定义二进制协议分析工具，支持实时抓包、TCP 流重组和 PSL 解析",
     long_about = None
 )]
 pub struct Cli {

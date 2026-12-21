@@ -1,8 +1,8 @@
 // PacketScope Schema Language (PSL) 示例 —— CHAT 演示协议（最小形态）。
 // 对应 fin-protoc 的 examples/chat.dsl，展示 PSL 与 PacketDSL 的映射关系。
 //
-// 注意：PSL 词法/语法/语义校验在 Phase 4 交付；本文件目前仅作为
-// 目标形态的设计参考（docs/psl-spec.md），尚不可被解析加载。
+// 同目录的 chat.pcap 包含两条 SimpleMessage，第一条跨越两个 TCP 包。
+// 在仓库或发布包根目录执行 packetscope analyze -i protocols/examples/chat.pcap -p CHAT。
 
 protocol CHAT v0.1.0 {
     transport tcp;

@@ -35,6 +35,8 @@ def verify(archive, root, binary, cross):
         exe = dist / binary.name
         assert exe.is_file()
         assert not (dist / "protocols" / "protocols").exists()
+        sample = dist / "protocols" / "examples" / "chat.pcap"
+        assert sample.is_file()
         schemas = sorted((dist / "protocols").rglob("*.psl"))
         assert len(schemas) == len(list(Path("protocols").rglob("*.psl"))) > 0
         if cross:
@@ -50,6 +52,12 @@ def verify(archive, root, binary, cross):
         assert b"CHAT " in listing and b"GLSE_MD " in listing
         for schema in schemas:
             run("validate", "--schema", schema)
+        output = run("analyze", "-i", sample, "-p", "CHAT", "--format", "json")
+        messages = [json.loads(line) for line in output.splitlines()]
+        assert [(row["type_name"], row["status"]) for row in messages] == [
+            ("SimpleMessage", "success"), ("SimpleMessage", "success")
+        ]
+        assert [span["packet_id"] for span in messages[0]["source_spans"]] == [1, 2]
         (work / "heartbeat.pcap").write_bytes(heartbeat())
         row = json.loads(run("analyze", "-i", "heartbeat.pcap", "-p", "GLSE_MD", "--format", "json"))
         assert row["type_name"] == "Heartbeat" and row["status"] == "success"
@@ -68,7 +76,7 @@ def main():
     archive = args.out / (args.root + ".tar.gz")
     with tarfile.open(archive, "w:gz") as tar:
         tar.add(args.binary, arcname=args.root + "/" + args.binary.name)
-        for name in ("README.md", "LICENSE", "CHANGELOG.md", "protocols"):
+        for name in ("README.md", "LICENSE", "CHANGELOG.md", "protocols", "docs", "tests/gt-auto"):
             tar.add(name, arcname=args.root + "/" + name)
     verify(archive, args.root, args.binary, args.cross)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()

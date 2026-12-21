@@ -1,202 +1,144 @@
 # PacketScope
 
-**基于 Rust + PCAP + TCP 流重组 + DSL 的可视化网络协议分析器**
+**用一份 PSL 描述自定义二进制协议，从抓包文件或实时 TCP 流中读出业务消息。**
 
-[![CI](https://github.com/xinchentechnote/packetscope/actions/workflows/ci.yml/badge.svg)](./.github/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![CI](https://github.com/xinchentechnote/packetscope/actions/workflows/ci.yml/badge.svg)](https://github.com/xinchentechnote/packetscope/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/xinchentechnote/packetscope)](https://github.com/xinchentechnote/packetscope/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-PacketScope 面向**自定义二进制协议**的解析与调试，目标是替代金融/网络协议开发中
-「Wireshark + Lua 插件 + tcpdump」的组合：
+PacketScope 是面向协议开发和网关联调的命令行工具。它先重组 TCP 字节流，再按 PSL 定义切分消息、解析字段并检查校验和。你可以在终端查看委托号和证券代码，也可以把结果写成 JSON Lines，交给测试脚本逐条比对。
 
-- **TCP 是字节流** —— 业务报文从重组后的双向流中框定（Framing），而非逐包解析；
-- **协议定义不硬编码** —— PSL（PacketScope Schema Language）描述协议结构，
-  运行时引擎解释执行，字段声明风格贴近 [fin-protoc](https://github.com/xinchentechnote/fin-protoc)
-  的 PacketDSL，便于迁移既有 `.dsl` 资产；
-- **字段 ↔ 字节双向联动** —— 每个解析字段携带偏移与长度：点字段高亮 Hex，点字节反查字段；
-- **CLI 与 GUI 共用一个分析内核** —— UI 不含任何协议知识；
-- **解析失败是数据不是异常** —— 错误带字节偏移与上下文，用于调试协议本身。
+下面是沪市模拟委托的实时输出节选。订单号 `PS00001234` 从消息起点偏移 28 字节，占 10 字节。
 
-架构设计全文见 [docs/architecture.md](docs/architecture.md)。
+```text
+#4 2026-12-21T14:42:52.149690Z SSE_BIN v0.57.0 C→S NewOrderSingle (58) 145 B [success] flow=1 packet=11
+  ...
+  ClOrdID: "PS00001234" @28+10
+  SecurityID: "680000" @38+12
+```
 
-## 当前状态
-
-CLI 已支持离线分析、实时抓包、TCP 流重组和 PSL 协议解析。JSON 分析支持逐包写出，消息中的字段可以定位到原报文字节。跨平台验证进度见 [Roadmap](docs/roadmap.md)。
-
-> **V1.1 修订：GUI 后置** —— GUI 从各阶段剥离，集中到 P7 基于冻结的分析内核
-> 一次交付；P2-P6 走 CLI 路线完整交付分析能力（理由见 roadmap.md）。
-
-| Phase | 内容 | 状态 |
-| --- | --- | --- |
-| P0 | 架构设计 | ✅ |
-| P1 | 项目骨架 | ✅ |
-| P2 | PCAP 离线分析（CLI：L2-L4 解码 / analyze / decode） | ✅ |
-| P3 | TCP Flow 与流重组（CLI：stream） | ✅ |
-| P4 | DSL Framing 与字段解析引擎（CLI：validate / protocols / analyze --protocol） | ✅ |
-| P5 | 实时抓包（CLI：capture，Ctrl-C/落盘/实时解析） | ✅ |
-| P5.1 | 可信离线分析（流缺口、消息诊断、PSL 校验、结果文件） | ✅ |
-| P5.2 | 实时可靠性、协议发现及发布包验收 | ✅ macOS、Linux 本地通过，Windows 仅交叉检查 |
-| P5.3 | 字段来源追溯、流式输出和缓冲上限 | ✅ 本地验收通过 |
-| P6 | 协议分析平台（PacketDSL 导入 / 导出 / 回归 / 插件 / replay） | ⬜ |
-| P7 | GUI 完整桌面端（基于冻结内核一次交付） | ⬜ |
+[下载发行包](https://github.com/xinchentechnote/packetscope/releases/latest) · [快速开始](#快速开始) · [编写协议](#编写协议) · [实时抓包](#实时抓包) · [沪深联调](#沪深联调) · [CLI 参考](docs/cli.md)
 
 ## 快速开始
 
-完整工作区使用 Rust Stable 1.95 或更新版本。默认构建需要 libpcap，Linux 需安装开发包。Windows 实时采集需要 [Npcap](https://npcap.com/) 和 SDK。只做离线分析可执行 `cargo build --locked -p packet-cli --no-default-features`。
+从 [GitHub Releases](https://github.com/xinchentechnote/packetscope/releases) 下载 **v0.2.0 或更新版本**的压缩包，解压后进入包含 `packetscope` 和 `protocols` 的目录。以下示例使用随包提供的合成数据，无需抓包权限、交易网关或 Rust 环境。
+
+| 平台 | 选择的压缩包后缀 | 抓包支持 |
+| --- | --- | --- |
+| macOS | Apple 芯片选 `aarch64-apple-darwin`，Intel 选 `x86_64-apple-darwin` | 离线分析、实时采集 |
+| Linux | `x86_64-unknown-linux-gnu` 或 `aarch64-unknown-linux-gnu` | 需要系统安装 libpcap |
+| Windows | `x86_64-pc-windows-msvc` | 预编译包仅支持离线分析，PowerShell 中用 `.\packetscope.exe` |
 
 ```bash
-# 列出网卡（Phase 1 即可用）
-cargo run -p packet-cli -- interfaces
+./packetscope analyze -i protocols/examples/chat.pcap -p CHAT
+```
 
-# 离线分析（Phase 2）：报文表 / JSON 行 / 汇总统计（退出码 2 = 有解析失败）
-cargo run -p packet-cli -- analyze --input capture.pcap
-cargo run -p packet-cli -- analyze --input capture.pcapng --format json
+你会看到两条 `SimpleMessage`，状态均为 `success`，正文分别是 `{"id":1}` 和 `{"id":2}`。打开 [chat.pcap](protocols/examples/chat.pcap) 可以看到，两个 TCP 包的边界与消息边界并不重合。
 
-# 协议分析，结果和诊断分别写入文件
-cargo run -p packet-cli -- analyze -i capture.pcap -p protocols/examples/chat.psl \
+```text
+TCP 包 1    [ 消息 1 的前 16 字节 ]
+TCP 包 2    [ 末 2 字节 ][ 消息 2 的全部 18 字节 ]
+```
+
+用同一份样例检查原始包、重组后的字节流和消息字段。
+
+```bash
+./packetscope decode -i protocols/examples/chat.pcap --packet-id 2
+./packetscope stream -i protocols/examples/chat.pcap --flow-id 1 --format annotated
+./packetscope analyze -i protocols/examples/chat.pcap -p CHAT \
   --format json -o messages.jsonl --summary summary.json
-
-# 单包深解析（Phase 2）：层树 + 三栏 Hex
-cargo run -p packet-cli -- decode --input capture.pcap --packet-id 3
-
-# 实时采集，收到 100 包、经过 30 秒或按 Ctrl-C 即停止
-cargo run -p packet-cli -- capture -i lo0 -f "tcp port 9001" -o live.pcap -p CHAT --max-packets 100 --duration 30
-
-# TCP 流重组（P3）：双向数据 + 缺失/重传注记
-cargo run -p packet-cli -- stream --input live.pcap --flow-id 1 --format annotated
-
-# 递归列出协议，校验单个文件
-cargo run -p packet-cli -- protocols
-cargo run -p packet-cli -- validate --schema protocols/examples/glse/md.psl
-
-cargo run -p packet-cli -- --help
 ```
 
-### 离线分析结果
+`messages.jsonl` 每行一条业务消息，包含字段值、偏移和来源包。第一条消息的 `source_spans` 指向包 1 和包 2。`summary.json` 单独记录统计和流异常。省略 `-p` 时，`analyze` 按网络包输出，也可读取 PCAPNG。
 
-`analyze --format json` 每行输出一条 JSON 记录。指定 `-p` 时按消息输出，省略时按报文输出。诊断和运行统计写入 stderr。默认逐包写出，首条记录立即刷新，读到文件末尾后按流 ID 清算。使用 `-o` 时会先写临时文件，成功后替换目标。写到 stdout 的数据无法撤回，脚本仍应检查退出码与 `--summary`。需要完整内存模式进行对照时加 `--retain-all`，文本分析与 `stream` 命令始终保留完整会话。
+## 编写协议
 
-**追溯字段来源**　协议消息包含 `protocol_version` 和按流偏移排列的 `source_spans`。原有 `source_packets` 仅表示最小、最大会话包号，中间可能夹有其他连接。以下两段共同贡献一条消息的 12 字节。
+PSL（PacketScope Schema Language）用文本描述消息边界、类型和字段。下面是 [chat.psl](protocols/examples/chat.psl) 的精简版。修改后可以直接加载，无需重新编译 PacketScope。
 
-```json
-[
-  {"packet_id": 1, "packet_offset": 54, "stream_offset": 0, "length": 11},
-  {"packet_id": 3, "packet_offset": 54, "stream_offset": 11, "length": 1}
-]
+```text
+protocol CHAT v0.1.0 {
+    transport tcp;
+    endian little;
+
+    framing length_prefix {
+        field total_length at 0 : u32;
+        includes_header true;
+    }
+
+    header { u16 msg_type; }
+    dispatch msg_type { 1 => SimpleMessage; }
+    message SimpleMessage {
+        string json_body : len(u32);
+    }
+}
 ```
 
-若该消息从流偏移 0 开始，正文字段的消息内偏移为 10、长度为 2，则应读取包 1 中偏移 64 处和包 3 中偏移 54 处的各一个字节。包号从 1 开始，字节偏移从 0 开始，包内偏移包含链路层头部。UDP 的流偏移从当前数据报载荷起点计算。
-
-| 退出码 | 脚本应如何处理 |
-| --- | --- |
-| 0 | 分析完成，未发现影响结果的异常。仅有握手时可为零消息 |
-| 2 | 分析完成，结果可供排查。检查截断、校验失败、重叠冲突、流缺口、残帧、消息解析错误或传输层完全不匹配。单独执行 `validate` 时表示 PSL 无效 |
-| 1 | 参数、输入、输出或协议加载失败，包括缺少自定义分帧插件。检查 stderr |
-
-**脚本兼容性**　过去可能返回 0 的业务校验错误和残帧现在返回 2。字段树可用时消息为 `partial`，无法完成解析时为 `failed`。缺口前后的独立消息仍可为 `success`，应同时检查整个进程的退出码。
-
-### 实时采集和配置
-
-在 macOS 回环接口抓取沪市模拟流量时，可在同一次采集中查看实时字段、保存解析结果和保留原始报文。在工程根目录运行以下命令，等显示抓包启动信息后再运行使用固定端口 9002 的 gt-auto 沪市用例。按 Ctrl-C 停止。
+帧头的 4 字节小端整数给出整条消息的长度。接着读取 2 字节的 `msg_type`。当值为 1 时，再读取 4 字节的字符串长度和对应的正文。因此 `json_body` 从偏移 10 开始。
 
 ```bash
-target/release/packetscope capture \
-  -i lo0 -f "tcp port 9002" \
+./packetscope protocols
+./packetscope validate --schema protocols/examples/chat.psl
+./packetscope analyze -i protocols/examples/chat.pcap -p protocols/examples/chat.psl
+```
+
+`-p` 接受协议名或文件路径。协议重名时直接指定文件。定长帧、分隔符、按头部计算长度、UDP 数据报、条件字段和校验和的写法见 [PSL 语法](docs/psl-spec.md) 与 [示例协议](protocols/examples)。
+
+## 实时抓包
+
+先运行 `./packetscope interfaces` 确认网卡并确保有采集权限。以下命令监听 macOS 回环接口的 TCP 9002 端口，Linux 通常使用 `lo`。等抓包就绪后启动对应端口的沪市模拟收发程序，按 Ctrl-C 停止。**同名输出文件会被覆盖。**
+
+```bash
+./packetscope capture \
+  -i lo0 \
+  -f "tcp port 9002" \
   --psl ./protocols/exchanges/sse_bin.psl \
   --format text --show-fields \
-  --jsonl messages.jsonl -o sse.pcap
+  --jsonl messages.jsonl \
+  -o sse.pcap
 ```
 
-| 参数 | 输出行为 |
+| 想做什么 | 使用方式 |
 | --- | --- |
-| `--psl` | 与 `-p`、`--protocol` 等价，接受 PSL 路径或协议名。下面三个消息输出选项均需指定协议 |
-| `--format text` | 每条消息显示时间、协议版本、方向、类型、长度、状态和来源包范围。改用 `--format json` 则向 stdout 逐行输出完整 JSON |
-| `--show-fields` | 在文本摘要下展开字段树，`@16+4` 表示从帧起点偏移 16 字节、长度为 4 字节。单独使用时默认启用文本输出 |
-| `--jsonl FILE` | 每解析出一条业务消息立即写入一行 JSON，包括完整字段树或失败原因。可以独立使用，也可以和终端显示同时使用 |
-| `-o FILE` | 保存原始网络包，供以后重放。一个业务消息可能跨多个 TCP 包，一个包也可能包含多条消息 |
+| 实时查看字段 | `--format text --show-fields` 展开每条消息的字段树 |
+| 让脚本消费结果 | `--jsonl messages.jsonl` 每解析一条消息就写一行 JSON，采集时可用 `tail -f messages.jsonl` 查看 |
+| 保留原始网络包 | `-o sse.pcap` 保存 PCAP，之后可用 `./packetscope analyze -i sse.pcap -p SSE_BIN` 重新解析 |
 
-仅指定协议时仍只显示运行统计。统计和诊断写入 stderr。JSONL 文件可在采集过程中用 `tail -f messages.jsonl` 查看，格式与离线 `analyze -p ... --format json` 一致。PCAP 与 JSONL 都会覆盖同名文件，请使用不同路径。实时输出独立于历史窗口，`--history-limit 0` 也可以逐条写出。
+`capture --psl` 与 `capture -p` 等价。仅指定协议时默认显示统计。脚本应检查退出码，`0` 表示正常完成，`2` 表示存在丢包或解析异常等问题，`1` 表示参数、输入输出或运行失败。详见 [CLI 参考](docs/cli.md)。
 
-`capture` 按 BPF 过滤后采集源交付的包数执行 `--max-packets`。正常停止时应满足 `delivered = processed + qdrop`。文件在入队前写入，成功刷新后可回读 `delivered` 包。队列满时跳过当前包的实时分析，已保存的包仍可离线分析。`kernel_drop`、`interface_drop` 单独报告，无法获取设备统计时显示 `unknown`。
+## 沪深联调
 
-`capture --history-limit N` 分别保留最近 N 个报文、N 条消息和 N 条已关闭流，默认各 1024 条。设为 0 时只保留累计结果和运行所需状态。历史窗口淘汰与队列丢包分别报告，淘汰不影响 pcap 落盘，也不会清除已计入汇总的错误。长期留存请使用 `-o`。
+随包提供的两份协议已用 gt-auto 在本机回环验证登录、平台状态、心跳、委托和确认。深市委托与确认限 `ApplID=010`。验证范围不包含真实交易所接入、行情、撤单、成交回报或生产容量。
 
-发现丢包或解析异常退出 2，采集、写入、刷新或线程失败退出 1。实时文件直接写入目标，运行中断时可能只保留部分记录。回环或校验和卸载环境可能出现 IPv4 头校验异常，请结合抓包位置排查。
-
-`protocols` 和 `-p` 递归搜索工作目录下的 `protocols` 和可执行文件旁的 `protocols`。可重复添加 `--paths <目录>`。优先匹配协议声明名，再匹配不含扩展名的文件名，忽略 ASCII 大小写。重名时用显式文件路径选定。自定义分帧插件需在执行前可用。
-
-用 `--config <文件>` 加载 TOML，缺省配置如下。相对路径从工作目录解析，`schema_paths` 替换默认搜索列表，可执行文件旁的协议目录始终参与发现。
-
-```toml
-schema_paths = ["./protocols"]
-max_flows = 100000
-max_buffered_bytes = 268435456
-max_stream_issues = 10000
-flow_idle_timeout_ms = 300000
-reassembly_pending_limit_bytes = 4194304
-reassembly_gap_timeout_ms = 5000
-```
-
-`max_buffered_bytes` 是活跃 TCP 连接共享的逻辑缓冲预算，默认 256 MiB，覆盖乱序和分帧数据及相关元数据。超出预算时提前清算最久未活动且还占用缓冲的流，报告 `buffer_budget` 并返回 2。历史记录、活跃流索引、分配器和当前处理批次另占内存。诊断明细默认保留前 10000 条，省略量写入 `omitted_stream_issues`。性能数据与复现命令见[性能记录](docs/performance.md)。
-
-## 开发
-
-```bash
-cargo fmt --all                # 格式（CI 强制）
-cargo check --workspace        # 编译检查
-cargo test --locked --workspace
-cargo test --locked --workspace --no-default-features
-cargo clippy --workspace --all-targets -- -D warnings   # Lint（CI 强制）
-```
-
-如有本机回环采集权限，可在 macOS 或 Linux 运行以下检查。打包脚本需要 Python 3.9 或更高版本，发布流程使用 3.12。脚本会从空目录调用解压后的二进制进行自检。
-
-```bash
-cargo build --locked --release -p packet-cli
-python3 scripts/check-live.py target/release/packetscope
-python3 scripts/package.py target/release/packetscope packetscope-local --out target/dist
-```
-
-### 沪深 Binary 抓包验证
-
-[SSE_BIN v0.57.0](protocols/exchanges/sse_bin.psl) 和 [SZSE_BIN v1.29.0](protocols/exchanges/szse_bin.psl) 覆盖登录、平台状态、心跳、委托和确认。深市委托与确认限 `ApplID=010`。每个市场的 CSV 流程、报文数据和 TOML 配置都在本工程维护。脚本使用相邻的 gt-auto 仓库在本机回环发包，步骤与边界见[测试方案和 DSL 设计](docs/exchange-capture.md)。
-
-| 市场 | 流程 CSV | gt-auto 配置 | 直接运行地址 |
+| 市场 | 协议定义 | 流程与模拟器配置 | 手动运行端口 |
 | --- | --- | --- | --- |
-| 沪市 | [sse_test_case.csv](tests/gt-auto/sse/sse_test_case.csv) | [gw-auto-sse.toml](tests/gt-auto/sse/gw-auto-sse.toml) | `[::1]:9002` |
-| 深市 | [szse_test_case.csv](tests/gt-auto/szse/szse_test_case.csv) | [gw-auto-szse.toml](tests/gt-auto/szse/gw-auto-szse.toml) | `[::1]:9003` |
+| 沪市 | [SSE_BIN v0.57.0](protocols/exchanges/sse_bin.psl) | [CSV](tests/gt-auto/sse/sse_test_case.csv) · [TOML](tests/gt-auto/sse/gw-auto-sse.toml) | 9002 |
+| 深市 | [SZSE_BIN v1.29.0](protocols/exchanges/szse_bin.psl) | [CSV](tests/gt-auto/szse/szse_test_case.csv) · [TOML](tests/gt-auto/szse/gw-auto-szse.toml) | 9003 |
 
-在 macOS 访达中双击 [run-exchanges.command](scripts/run-exchanges.command)，或从工程根目录执行以下命令。脚本自动构建 PacketScope 与 gt-auto，依次验证两市。每次先启动回环抓包，等抓包就绪后再发包，完成后自动停止抓包、分析并打印结果目录。仅替换 TOML 运行副本中的端口。
+**从源码运行完整联调**需要 macOS 或 Linux、Rust、libpcap、Python 3.9+、Go 1.25.5、IPv6 回环抓包权限，以及与 PacketScope 同级的 gt-auto 源码目录。已有抓包文件时，直接使用 `analyze` 即可。
 
 ```bash
 ./scripts/run-exchanges.command
 ```
 
-终端在抓包期间逐条显示 PSL 解码结果。脚本确认 `messages.jsonl` 已收到预期消息后停止采集，再用 PCAP 回放核对并生成 `messages.txt`。追加 `--market sse` 或 `--market szse` 可单独运行一个市场。gt-auto 放在其他位置时用 `--gt-auto <源码目录>` 指定。
+脚本自动选择临时端口，先启动抓包，再用 gt-auto 发包，最后比对实时结果和离线解析结果。追加 `--market sse` 或 `--market szse` 可单独运行一个市场，`--gt-auto <目录>` 可指定源码位置。详见[联调步骤与验收标准](docs/exchange-capture.md)。
 
-### Workspace 结构
+## 从源码构建
 
-| crate | 职责 |
-| --- | --- |
-| `packet-model` | 共享数据模型（Packet / Flow / Message / Field），零工作区依赖 |
-| `packet-capture` | libpcap 封装 + `CaptureSource` 抽象（`libpcap` feature 门控）|
-| `packet-decode` | Ethernet / IPv4 / IPv6 / TCP / UDP 解码（Phase 2 完整实现）|
-| `packet-reassembly` | TCP 流重组（纯算法，wrapping 序列号数学已实现并测试）|
-| `packet-flow` | 流表与生命周期管理 |
-| `packet-framing` | 消息边界识别（六种框定方式，Phase 4 实现）|
-| `packet-dsl` | PSL 语言层：IR / 校验（Phase 4 提供解析器）|
-| `packet-parser` | Schema 运行时引擎 + 协议注册表 |
-| `packet-filter` | 四类过滤（Capture / Display / Stream / Field）|
-| `packet-storage` | JSON 导出、经典 PCAP 落盘，CSV 待实现 |
-| `packet-core` | pipeline 编排、Session、配置、日志 |
-| `packet-fixtures` | 测试地基：程序化合成 pcap（dev-only）|
-| `packet-cli` | `packetscope` 命令行（clap）|
-| `packet-gui` | `packetscope-gui` 桌面应用（egui/eframe）|
+使用 Rust stable（完整工作区要求 1.95+）。默认构建依赖 libpcap，Debian 和 Ubuntu 可安装 `libpcap-dev`。Windows 实时采集需要 [Npcap](https://npcap.com/) 和 SDK。
 
-### 平台说明
+```bash
+git clone https://github.com/xinchentechnote/packetscope.git
+cd packetscope
+cargo build --locked --release -p packet-cli
+./target/release/packetscope analyze -i protocols/examples/chat.pcap -p CHAT
+```
 
-- **macOS / Linux**：开箱即用（系统 libpcap）。
-- **Windows**：实时抓包需 Npcap；无 Npcap SDK 的环境（如 CI）以
-  `--no-default-features` 构建，保留 pcap、pcapng 和模拟源，关闭网卡枚举与实时采集。
+只做离线分析可在构建命令末尾加 `--no-default-features`。在仓库根目录运行上面的示例时，将 `./packetscope` 换成 `./target/release/packetscope`。
 
-## 许可证
+## 项目文档
 
-[MIT](./LICENSE)
+- [CLI 参考、TOML 配置与开发检查](docs/cli.md) · [性能记录](docs/performance.md)
+- [架构设计](docs/architecture.md) · [TCP 流重组与限制](docs/tcp-reassembly.md) · [PSL 语法](docs/psl-spec.md)
+- [更新日志](CHANGELOG.md) · [路线图](docs/roadmap.md) · [问题反馈](https://github.com/xinchentechnote/packetscope/issues)
+
+当前交付命令行工具，桌面 GUI 和按原始时序回放仍在规划中。项目采用 [MIT 许可证](LICENSE)。
