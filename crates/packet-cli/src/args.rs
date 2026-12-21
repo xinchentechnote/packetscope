@@ -72,6 +72,10 @@ pub struct CaptureArgs {
     #[arg(long)]
     pub buffer_size: Option<u32>,
 
+    /// 分别保留最近 N 个报文、消息和已关闭流，0 仅保留统计
+    #[arg(long, default_value_t = 1024)]
+    pub history_limit: usize,
+
     /// 每包最大捕获字节数（snaplen）
     #[arg(long)]
     pub snaplen: Option<u32>,
@@ -98,6 +102,10 @@ pub struct AnalyzeArgs {
     /// 输出文件（缺省打印到 stdout）
     #[arg(short, long)]
     pub output: Option<PathBuf>,
+
+    /// JSON 分析时保留完整会话，读完后一次输出（默认逐包写出）
+    #[arg(long)]
+    pub retain_all: bool,
 
     /// 将运行统计和流诊断写入单独的 JSON 文件
     #[arg(long)]

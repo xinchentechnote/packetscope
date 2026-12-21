@@ -19,7 +19,7 @@ PacketScope 面向**自定义二进制协议**的解析与调试，目标是替�
 
 ## 当前状态
 
-CLI 已支持离线分析、实时抓包、TCP 流重组和 PSL 协议解析。P5.2 聚焦丢包计数、停止和写盘可靠性。跨平台验证进度见 [Roadmap](docs/roadmap.md)。
+CLI 已支持离线分析、实时抓包、TCP 流重组和 PSL 协议解析。JSON 分析支持逐包写出，消息中的字段可以定位到原报文字节。跨平台验证进度见 [Roadmap](docs/roadmap.md)。
 
 > **V1.1 修订：GUI 后置** —— GUI 从各阶段剥离，集中到 P7 基于冻结的分析内核
 > 一次交付；P2-P6 走 CLI 路线完整交付分析能力（理由见 roadmap.md）。
@@ -34,7 +34,7 @@ CLI 已支持离线分析、实时抓包、TCP 流重组和 PSL 协议解析。P
 | P5 | 实时抓包（CLI：capture，Ctrl-C/落盘/实时解析） | ✅ |
 | P5.1 | 可信离线分析（流缺口、消息诊断、PSL 校验、结果文件） | ✅ |
 | P5.2 | 实时可靠性、协议发现及发布包验收 | ✅ macOS、Linux 本地通过，Windows 仅交叉检查 |
-| P5.3 | 字段来源追溯、流式输出和内存上限 | ⬜ |
+| P5.3 | 字段来源追溯、流式输出和缓冲上限 | ✅ 本地验收通过 |
 | P6 | 协议分析平台（PacketDSL 导入 / 导出 / 回归 / 插件 / replay） | ⬜ |
 | P7 | GUI 完整桌面端（基于冻结内核一次交付） | ⬜ |
 
@@ -72,7 +72,18 @@ cargo run -p packet-cli -- --help
 
 ### 离线分析结果
 
-`analyze --format json` 每行输出一条 JSON 记录。指定 `-p` 时按消息输出，省略时按报文输出。诊断和运行统计写入 stderr。使用 `-o` 时 stdout 不重复输出结果，`--summary` 可单独保存包含流异常的 JSON 汇总。
+`analyze --format json` 每行输出一条 JSON 记录。指定 `-p` 时按消息输出，省略时按报文输出。诊断和运行统计写入 stderr。默认逐包写出，首条记录立即刷新，读到文件末尾后按流 ID 清算。使用 `-o` 时会先写临时文件，成功后替换目标。写到 stdout 的数据无法撤回，脚本仍应检查退出码与 `--summary`。需要完整内存模式进行对照时加 `--retain-all`，文本分析与 `stream` 命令始终保留完整会话。
+
+**追溯字段来源**　协议消息包含 `protocol_version` 和按流偏移排列的 `source_spans`。原有 `source_packets` 仅表示最小、最大会话包号，中间可能夹有其他连接。以下两段共同贡献一条消息的 12 字节。
+
+```json
+[
+  {"packet_id": 1, "packet_offset": 54, "stream_offset": 0, "length": 11},
+  {"packet_id": 3, "packet_offset": 54, "stream_offset": 11, "length": 1}
+]
+```
+
+若该消息从流偏移 0 开始，正文字段的消息内偏移为 10、长度为 2，则应读取包 1 中偏移 64 处和包 3 中偏移 54 处的各一个字节。包号从 1 开始，字节偏移从 0 开始，包内偏移包含链路层头部。UDP 的流偏移从当前数据报载荷起点计算。
 
 | 退出码 | 脚本应如何处理 |
 | --- | --- |
@@ -86,6 +97,8 @@ cargo run -p packet-cli -- --help
 
 `capture` 按 BPF 过滤后采集源交付的包数执行 `--max-packets`。正常停止时应满足 `delivered = processed + qdrop`。文件在入队前写入，成功刷新后可回读 `delivered` 包。队列满时跳过当前包的实时分析，已保存的包仍可离线分析。`kernel_drop`、`interface_drop` 单独报告，无法获取设备统计时显示 `unknown`。
 
+`capture --history-limit N` 分别保留最近 N 个报文、N 条消息和 N 条已关闭流，默认各 1024 条。设为 0 时只保留累计结果和运行所需状态。历史窗口淘汰与队列丢包分别报告，淘汰不影响 pcap 落盘，也不会清除已计入汇总的错误。长期留存请使用 `-o`。
+
 发现丢包或解析异常退出 2，采集、写入、刷新或线程失败退出 1。实时文件直接写入目标，运行中断时可能只保留部分记录。回环或校验和卸载环境可能出现 IPv4 头校验异常，请结合抓包位置排查。
 
 `protocols` 和 `-p` 递归搜索工作目录下的 `protocols` 和可执行文件旁的 `protocols`。可重复添加 `--paths <目录>`。优先匹配协议声明名，再匹配不含扩展名的文件名，忽略 ASCII 大小写。重名时用显式文件路径选定。自定义分帧插件需在执行前可用。
@@ -95,10 +108,14 @@ cargo run -p packet-cli -- --help
 ```toml
 schema_paths = ["./protocols"]
 max_flows = 100000
+max_buffered_bytes = 268435456
+max_stream_issues = 10000
 flow_idle_timeout_ms = 300000
 reassembly_pending_limit_bytes = 4194304
 reassembly_gap_timeout_ms = 5000
 ```
+
+`max_buffered_bytes` 是活跃 TCP 连接共享的逻辑缓冲预算，默认 256 MiB，覆盖乱序和分帧数据及相关元数据。超出预算时提前清算最久未活动且还占用缓冲的流，报告 `buffer_budget` 并返回 2。历史记录、活跃流索引、分配器和当前处理批次另占内存。诊断明细默认保留前 10000 条，省略量写入 `omitted_stream_issues`。性能数据与复现命令见[性能记录](docs/performance.md)。
 
 ## 开发
 

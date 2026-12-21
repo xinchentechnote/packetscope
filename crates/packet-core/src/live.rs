@@ -34,6 +34,8 @@ pub struct LiveCounters {
     pub queue_dropped: AtomicU64,
     pub messages: AtomicU64,
     pub flows_closed: AtomicU64,
+    pub active_flows: AtomicU64,
+    pub buffered_bytes: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -265,6 +267,13 @@ fn consume(
     clock: Instant,
 ) -> Result<AnalysisEngine, CoreError> {
     let update = |engine: &AnalysisEngine| {
+        let usage = engine.resource_usage();
+        counters
+            .active_flows
+            .store(usage.active_flows as u64, Relaxed);
+        counters
+            .buffered_bytes
+            .store(usage.buffered_bytes() as u64, Relaxed);
         counters
             .messages
             .store(engine.session().message_count() as u64, Relaxed);

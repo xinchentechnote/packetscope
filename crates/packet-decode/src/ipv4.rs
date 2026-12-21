@@ -89,7 +89,8 @@ pub fn decode_ipv4(data: Bytes) -> DecodedLayers {
         return out;
     }
 
-    dispatch_transport(out, proto_num, data.slice(ihl..))
+    // 链路层填充或帧尾数据不属于传输层，不能进入 TCP 重组。
+    dispatch_transport(out, proto_num, data.slice(ihl..ihl + captured_payload_len))
 }
 
 /// 传输层分派（TCP / UDP；ICMP 等解析到协议号即止）。

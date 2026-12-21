@@ -2906,6 +2906,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "packet-model",
+ "serde",
  "serde_json",
  "smol_str 0.3.7",
  "thiserror 2.0.21",

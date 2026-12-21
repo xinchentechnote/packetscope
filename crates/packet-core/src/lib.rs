@@ -17,10 +17,10 @@ pub mod session;
 pub mod telemetry;
 
 pub use config::{Config, Theme};
-pub use engine::AnalysisEngine;
+pub use engine::{AnalysisEngine, ResourceUsage};
 pub use error::CoreError;
 pub use events::{CaptureEndReason, SessionEvent};
-pub use session::Session;
+pub use session::{HistoryCounts, LookupError, Session};
 
 pub mod export;
 mod outcome;

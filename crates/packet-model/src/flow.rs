@@ -30,6 +30,8 @@ pub enum CloseReason {
     IdleTimeout,
     /// 流表容量压力下被驱逐。
     Evicted,
+    /// 乱序与分帧共享的缓冲预算耗尽。
+    BufferLimit,
     /// 同四元组出现新 SYN，旧流被复用替代。
     Reuse,
     /// 离线文件读取到 EOF 的统一清算。
@@ -43,6 +45,7 @@ impl std::fmt::Display for CloseReason {
             Self::Rst => "RST",
             Self::IdleTimeout => "idle-timeout",
             Self::Evicted => "evicted",
+            Self::BufferLimit => "buffer-limit",
             Self::Reuse => "port-reuse",
             Self::CaptureEnd => "capture-end",
         };

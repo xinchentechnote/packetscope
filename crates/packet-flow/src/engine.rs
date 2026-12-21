@@ -34,6 +34,7 @@ pub enum FlowEvent {
         bytes: Bytes,
         first_pkt: packet_model::PacketId,
         last_pkt: packet_model::PacketId,
+        origin: Option<packet_model::PacketOrigin>,
     },
     /// 单段级标志（重传/乱序/重叠冲突），附流偏移。
     SegmentFlag {
@@ -75,6 +76,7 @@ struct FlowBuffers {
 /// 流引擎。
 pub struct FlowEngine {
     table: FlowTable,
+    pending: packet_model::BufferUsage,
     buffers: rustc_hash::FxHashMap<FlowId, FlowBuffers>,
     /// 每流一项，离线使用报文时间，实时使用单调时间。
     idle_index: BTreeSet<(Duration, FlowId)>,
@@ -105,6 +107,7 @@ impl FlowEngine {
     ) -> Self {
         Self {
             table: FlowTable::new(max_flows),
+            pending: Default::default(),
             gap_index: BTreeSet::new(),
             buffers: rustc_hash::FxHashMap::default(),
             idle_index: BTreeSet::new(),
@@ -116,6 +119,40 @@ impl FlowEngine {
     /// 活跃流表。
     pub fn table(&self) -> &FlowTable {
         &self.table
+    }
+
+    pub fn pending_usage(&self) -> packet_model::BufferUsage {
+        self.pending
+    }
+
+    /// 索引记录估算，仅计键值本身，不含 BTree / HashMap 预留和节点头。
+    pub fn index_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.table.len()
+            * (size_of::<FlowKey>() + size_of::<(FlowId, FlowKey)>() + size_of::<FlowId>())
+            + self.idle_index.len() * size_of::<(Duration, FlowId)>()
+            + self.gap_index.len() * size_of::<(Duration, FlowId, usize)>()
+    }
+
+    /// 仅在超预算时查找仍占用缓冲的最久未活动流。空闲的无数据连接不受影响。
+    pub fn evict_buffered(
+        &mut self,
+        framed: impl Fn(FlowId) -> bool,
+    ) -> Option<(FlowId, Vec<FlowEvent>)> {
+        let &(_, id) = self.idle_index.iter().find(|&&(_, id)| {
+            framed(id)
+                || self
+                    .table
+                    .get_by_id(id)
+                    .is_some_and(|flow| !flow.anomalies.is_empty())
+                || self
+                    .buffers
+                    .get(&id)
+                    .is_some_and(|state| state.buffers.iter().any(|b| b.buffer_usage().total() > 0))
+        })?;
+        let mut events = Vec::new();
+        self.close_flow(id, CloseReason::BufferLimit, &mut events)
+            .then_some((id, events))
     }
 
     /// 处理一个 TCP 包（`tcp` 来自 decode 的 TCP 层）。
@@ -182,7 +219,9 @@ impl FlowEngine {
         });
         let buf = &mut buffers.buffers[direction.as_index()];
 
+        let before = buf.buffer_usage();
         let previous_gap = buf.stats().gap_events;
+        let anomalies = flow.anomalies.len();
         // 双向分别以 SYN 或 SYN+ACK 建立锚点。TFO 数据按限制 L3 跳过。
         if tcp.flags.syn {
             buf.on_syn(tcp.seq);
@@ -193,7 +232,12 @@ impl FlowEngine {
                 events.push(FlowEvent::Anomaly { flow_id, anomaly });
             }
         } else if !tcp.payload.is_empty() {
-            let buffer_events = buf.on_segment(tcp.seq, tcp.payload.clone(), pkt.id, pkt.timestamp);
+            let buffer_events = buf.on_segment_at(
+                tcp.seq,
+                tcp.payload.clone(),
+                pkt.id,
+                pkt.origin_of(&tcp.payload),
+            );
             for event in &buffer_events {
                 if let ReassemblyEvent::SegmentFlag {
                     kind: SegmentFlagKind::OverlapMismatch,
@@ -245,6 +289,9 @@ impl FlowEngine {
             }
         }
 
+        self.pending.replace(before, buf.buffer_usage());
+        self.pending.metadata +=
+            (flow.anomalies.len() - anomalies) * std::mem::size_of::<packet_model::FlowAnomaly>();
         self.idle_index.remove(&(buffers.idle_at, flow_id));
         buffers.idle_at = buffers.idle_at.max(now);
         flow.last_seen = flow.last_seen.max(pkt.timestamp);
@@ -256,12 +303,19 @@ impl FlowEngine {
         events
     }
 
+    /// 按会话流 ID 依次清算。流式调用者可以在两条流之间写出并释放消息。
+    pub fn finish_next(&mut self) -> Option<Vec<FlowEvent>> {
+        let id = self.table.iter_by_id().next()?.id;
+        let mut events = Vec::new();
+        self.close_flow(id, CloseReason::CaptureEnd, &mut events)
+            .then_some(events)
+    }
+
     /// 捕获结束：清算全部活跃流。
     pub fn on_capture_end(&mut self) -> Vec<FlowEvent> {
         let mut events = Vec::new();
-        let ids: Vec<FlowId> = self.buffers.keys().copied().collect();
-        for id in ids {
-            self.close_flow(id, CloseReason::CaptureEnd, &mut events);
+        while let Some(batch) = self.finish_next() {
+            events.extend(batch);
         }
         events
     }
@@ -279,7 +333,9 @@ impl FlowEngine {
             };
             let buf = &mut state.buffers[i];
             let direction = [Direction::ClientToServer, Direction::ServerToClient][i];
+            let before = buf.buffer_usage();
             push_reassembly_events(&mut events, id, direction, buf.on_gap_timeout());
+            self.pending.replace(before, buf.buffer_usage());
             state.gap_due[i] = None;
             if buf.pending_bytes() > 0 {
                 let next = now.saturating_add(self.reassembly_cfg.gap_timeout);
@@ -314,6 +370,7 @@ impl FlowEngine {
         let Some(mut flow) = self.table.remove(&key) else {
             return false;
         };
+        self.pending.metadata -= std::mem::size_of_val(flow.anomalies.as_slice());
         self.idle_index.remove(&(buffers.idle_at, id));
         for (i, due) in buffers.gap_due.into_iter().enumerate() {
             if let Some(due) = due {
@@ -323,6 +380,7 @@ impl FlowEngine {
 
         for dir in [Direction::ClientToServer, Direction::ServerToClient] {
             let buf = &mut buffers.buffers[dir.as_index()];
+            self.pending.replace(buf.buffer_usage(), Default::default());
             let evs = if reason == CloseReason::Rst {
                 buf.on_rst()
             } else {
@@ -357,7 +415,9 @@ fn push_reassembly_events(
                 stream_offset,
                 bytes,
                 packets,
+                origin,
             } => out.push(FlowEvent::StreamData {
+                origin,
                 flow_id,
                 direction,
                 start_seq,

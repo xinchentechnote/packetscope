@@ -403,3 +403,137 @@ fn config_limits_reach_the_reassembler() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("overflow"));
 }
+
+#[test]
+fn json_keeps_coarse_span_and_exports_exact_frame_sources() {
+    let data = streams::CHAT_FRAME;
+    let frames = streams::client_segments(&[(0, &data[..11]), (11, &data[11..])]);
+    let rows = run(frames, &["analyze", "-p", CHAT]);
+    assert_eq!(rows[0]["protocol_version"], "v0.1.0");
+    assert_eq!(rows[0]["source_packets"], serde_json::json!([2, 3]));
+    assert_eq!(
+        rows[0]["source_spans"],
+        serde_json::json!([
+            {"packet_id": 2, "packet_offset": 54, "stream_offset": 0, "length": 11},
+            {"packet_id": 3, "packet_offset": 54, "stream_offset": 11, "length": 1}
+        ])
+    );
+    let chunks = run(streams::overlapping_fill(), &["stream", "--flow-id", "1"]);
+    assert_eq!(chunks[0]["packet_id"], 3);
+    assert_eq!(chunks[0]["packet_offset"], 54);
+    assert_eq!(chunks[1]["packet_id"], 2);
+}
+
+#[test]
+fn streaming_matches_full_output_diagnostics_and_exit_codes() {
+    let data = streams::CHAT_FRAME;
+    let tail = [&data[9..], data].concat();
+    let mut checksum = [0u8; 22];
+    checksum[0] = 1;
+    let cases = [
+        (streams::chat(), None),
+        (
+            streams::client_segments(&[(0, &data[..5]), (5, &[&data[5..], data].concat())]),
+            Some(CHAT),
+        ),
+        (
+            streams::client_segments(&[(5, &data[5..]), (0, &data[..5])]),
+            Some(CHAT),
+        ),
+        (
+            streams::client_segments(&[(0, &data[..6]), (9, &tail)]),
+            Some(CHAT),
+        ),
+        (streams::client_segments(&[(0, &data[..9])]), Some(CHAT)),
+        (
+            streams::client_segments(&[(0, b"\x06\0\0\0\x01\0")]),
+            Some(CHAT),
+        ),
+        (
+            streams::client_segments(&[(0, &checksum)]),
+            Some("protocols/examples/glse/hb.psl"),
+        ),
+        (streams::chat(), Some("protocols/examples/glse/md.psl")),
+        (Vec::new(), Some(CHAT)),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.pcap");
+    let summary = dir.path().join("summary.json");
+    for (frames, schema) in cases {
+        write_capture(&input, frames);
+        let mut command = cli();
+        command
+            .args(["analyze", "--format", "json", "-i"])
+            .arg(&input)
+            .arg("--summary")
+            .arg(&summary);
+        if let Some(path) = schema {
+            command.args(["-p", path]);
+        }
+        let stream = command.output().unwrap();
+        assert!(matches!(stream.status.code(), Some(0 | 2)), "{stream:?}");
+        let stats = std::fs::read(&summary).unwrap();
+        let full = command.arg("--retain-all").output().unwrap();
+        assert_eq!(stream.status.code(), full.status.code());
+        assert_eq!(stream.stdout, full.stdout);
+        assert_eq!(stream.stderr, full.stderr);
+        assert_eq!(stats, std::fs::read(&summary).unwrap());
+    }
+}
+
+#[test]
+fn streaming_read_error_preserves_previous_files() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("truncated.pcap");
+    let result = dir.path().join("result.jsonl");
+    let summary = dir.path().join("summary.json");
+    write_capture(&input, streams::chat());
+    let mut input_file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&input)
+        .unwrap();
+    input_file.write_all(&[1, 2, 3]).unwrap();
+    drop(input_file);
+    for path in [&result, &summary] {
+        std::fs::write(path, b"previous").unwrap();
+    }
+    let out = cli()
+        .args(["analyze", "--format", "json", "-p", CHAT, "-i"])
+        .arg(input)
+        .arg("-o")
+        .arg(&result)
+        .arg("--summary")
+        .arg(&summary)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    for path in [result, summary] {
+        assert_eq!(std::fs::read(path).unwrap(), b"previous");
+    }
+}
+
+#[test]
+fn cli_diagnostic_limit_does_not_turn_an_incomplete_stream_into_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("limits.toml");
+    std::fs::write(&config, "max_stream_issues = 0\nmax_buffered_bytes = 1\n").unwrap();
+    let summary = dir.path().join("summary.json");
+    let result = invoke(
+        streams::client_segments(&[(0, &streams::CHAT_FRAME[..5])]),
+        &[
+            "analyze",
+            "-p",
+            CHAT,
+            "--config",
+            config.to_str().unwrap(),
+            "--summary",
+            summary.to_str().unwrap(),
+        ],
+        2,
+    );
+    let stats: Value = serde_json::from_slice(&std::fs::read(summary).unwrap()).unwrap();
+    assert_eq!(stats["omitted_stream_issues"], 2);
+    assert!(stats["stream_issues"].as_array().unwrap().is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("stream_issues=2"));
+}

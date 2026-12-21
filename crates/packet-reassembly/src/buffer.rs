@@ -25,6 +25,7 @@ use crate::seq::seq_delta;
 struct PendingSegment {
     bytes: Bytes,
     pkt: PacketId,
+    origin: Option<packet_model::PacketOrigin>,
 }
 
 impl PendingSegment {
@@ -105,6 +106,14 @@ impl TcpStreamBuffer {
         self.pending_bytes
     }
 
+    pub fn buffer_usage(&self) -> packet_model::BufferUsage {
+        packet_model::BufferUsage {
+            payload: self.pending_bytes,
+            metadata: self.pending.len() * std::mem::size_of::<(u64, PendingSegment)>()
+                + (self.gaps.len() + self.abandoned.len()) * std::mem::size_of::<GapRange>(),
+        }
+    }
+
     pub fn gaps(&self) -> &[GapRange] {
         if self.closed.is_some() {
             &self.abandoned
@@ -145,6 +154,17 @@ impl TcpStreamBuffer {
         pkt: PacketId,
         _ts: Timestamp,
     ) -> Vec<ReassemblyEvent> {
+        self.on_segment_at(seq, payload, pkt, None)
+    }
+
+    /// 携带原报文偏移的输入。等待补洞期间无需持有历史报文索引。
+    pub fn on_segment_at(
+        &mut self,
+        seq: u32,
+        payload: Bytes,
+        pkt: PacketId,
+        mut origin: Option<packet_model::PacketOrigin>,
+    ) -> Vec<ReassemblyEvent> {
         if payload.is_empty() || self.closed.is_some() {
             // 纯 ACK / 关闭后的迟到段：不进状态机
             return Vec::new();
@@ -166,6 +186,7 @@ impl TcpStreamBuffer {
                 return events;
             }
             self.stats.overlaps += 1;
+            origin = origin.and_then(|at| at.advance(overlap as u32));
             payload.slice(overlap..)
         } else {
             payload
@@ -173,7 +194,13 @@ impl TcpStreamBuffer {
 
         if delta > 0 {
             self.stats.out_of_order += 1;
-            self.clip_and_insert(self.next_offset + delta as u64, payload, pkt, &mut events);
+            self.clip_and_insert(
+                self.next_offset + delta as u64,
+                payload,
+                pkt,
+                origin,
+                &mut events,
+            );
             self.enforce_pending_limit(&mut events);
         } else {
             let end = self.next_offset + payload.len() as u64;
@@ -182,14 +209,14 @@ impl TcpStreamBuffer {
                 .first_key_value()
                 .is_none_or(|(&start, _)| start >= end)
             {
-                self.deliver(payload, pkt, &mut events);
+                self.deliver(payload, pkt, origin, &mut events);
             } else {
                 // 填洞段也可能覆盖一个或多个先到的乱序段。
-                self.clip_and_insert(self.next_offset, payload, pkt, &mut events);
+                self.clip_and_insert(self.next_offset, payload, pkt, origin, &mut events);
             }
             while let Some(seg) = self.pending.remove(&self.next_offset) {
                 self.pending_bytes -= seg.len();
-                self.deliver(seg.bytes, seg.pkt, &mut events);
+                self.deliver(seg.bytes, seg.pkt, seg.origin, &mut events);
             }
             self.try_finish(&mut events);
         }
@@ -228,7 +255,13 @@ impl TcpStreamBuffer {
         })
     }
 
-    fn deliver(&mut self, bytes: Bytes, pkt: PacketId, events: &mut Vec<ReassemblyEvent>) {
+    fn deliver(
+        &mut self,
+        bytes: Bytes,
+        pkt: PacketId,
+        origin: Option<packet_model::PacketOrigin>,
+        events: &mut Vec<ReassemblyEvent>,
+    ) {
         let stream_offset = self.next_offset;
         let start_seq = self.next_seq().unwrap_or_default();
         self.next_offset += bytes.len() as u64;
@@ -239,6 +272,7 @@ impl TcpStreamBuffer {
             stream_offset,
             bytes,
             packets: PacketSpan::single(pkt),
+            origin,
         });
     }
 
@@ -291,7 +325,7 @@ impl TcpStreamBuffer {
             self.skip_to(offset, &mut events);
             while let Some(seg) = self.pending.remove(&self.next_offset) {
                 self.pending_bytes -= seg.len();
-                self.deliver(seg.bytes, seg.pkt, &mut events);
+                self.deliver(seg.bytes, seg.pkt, seg.origin, &mut events);
             }
             self.try_finish(&mut events);
             self.refresh_gap(&mut events);
@@ -308,7 +342,7 @@ impl TcpStreamBuffer {
         self.gaps.clear();
         for (offset, seg) in std::mem::take(&mut self.pending) {
             self.skip_to(offset, &mut events);
-            self.deliver(seg.bytes, seg.pkt, &mut events);
+            self.deliver(seg.bytes, seg.pkt, seg.origin, &mut events);
         }
         self.pending_bytes = 0;
         // 即使缺口后没有缓存数据，FIN 也能证明流尾存在缺失。
@@ -345,6 +379,7 @@ impl TcpStreamBuffer {
         start: u64,
         payload: Bytes,
         pkt: PacketId,
+        origin: Option<packet_model::PacketOrigin>,
         events: &mut Vec<ReassemblyEvent>,
     ) {
         let end = start + payload.len() as u64;
@@ -385,9 +420,10 @@ impl TcpStreamBuffer {
         let tail = (cursor < end).then_some(cursor..end);
         for range in uncovered.into_iter().chain(tail) {
             let bytes = payload.slice((range.start - start) as usize..(range.end - start) as usize);
+            let origin = origin.and_then(|at| at.advance(u32::try_from(range.start - start).ok()?));
             self.pending_bytes += bytes.len();
             self.pending
-                .insert(range.start, PendingSegment { bytes, pkt });
+                .insert(range.start, PendingSegment { bytes, pkt, origin });
         }
     }
 

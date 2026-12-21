@@ -2,7 +2,29 @@
 
 use bytes::Bytes;
 
-use packet_model::PacketSpan;
+use packet_model::{PacketSpan, SourceSpan};
+use std::sync::Arc;
+
+/// 未提供包内偏移或输入已经是多个包的聚合时，不能推断精确来源。
+pub(crate) fn source_span(
+    packets: PacketSpan,
+    offset: Option<u32>,
+    at: u64,
+    len: usize,
+) -> Option<SourceSpan> {
+    if packets.first != packets.last || len == 0 {
+        return None;
+    }
+    let packet_offset = offset?;
+    let length = u32::try_from(len).ok()?;
+    packet_offset.checked_add(length)?;
+    Some(SourceSpan {
+        packet_id: packets.first,
+        packet_offset,
+        stream_offset: at,
+        length,
+    })
+}
 
 /// 从重组流数据中框定出的完整业务消息。
 #[derive(Debug, Clone, PartialEq)]
@@ -14,6 +36,10 @@ pub struct FramedMessage {
     pub stream_offset: u64,
     /// 贡献报文区间。
     pub packets: PacketSpan,
+    /// 取最后到达的贡献包的时间，不能按时间戳大小推断包序。
+    pub timestamp: Option<packet_model::Timestamp>,
+    /// 帧中实际保留的原始片段，按流偏移排序。
+    pub source_spans: Arc<[SourceSpan]>,
 }
 
 /// 重组流中的缺失区间（字节偏移，`from < to`）。
@@ -53,7 +79,24 @@ pub struct IncompleteFrame {
 pub trait MessageFramer: Send {
     /// 推入一段连续流数据（`at` 为流偏移，`span` 为贡献报文区间），
     /// 完整消息追加到 `out`。
-    fn on_data(&mut self, data: &Bytes, at: u64, span: PacketSpan, out: &mut Vec<FramedMessage>);
+    fn on_data(&mut self, data: &Bytes, at: u64, span: PacketSpan, out: &mut Vec<FramedMessage>) {
+        self.on_data_at(data, at, span, None, out);
+    }
+
+    /// 传入单包切片在原始报文中的起始偏移，用于反向定位。
+    fn on_data_at(
+        &mut self,
+        data: &Bytes,
+        at: u64,
+        span: PacketSpan,
+        origin: Option<packet_model::PacketOrigin>,
+        out: &mut Vec<FramedMessage>,
+    );
+
+    /// 内建流式分帧器返回等待后续输入的有效字节和来源元数据。
+    fn buffer_usage(&self) -> packet_model::BufferUsage {
+        packet_model::BufferUsage::default()
+    }
 
     /// 结束时取出残帧并清空缓存。调用两次不能重复报告。
     fn finish(&mut self) -> Option<IncompleteFrame> {

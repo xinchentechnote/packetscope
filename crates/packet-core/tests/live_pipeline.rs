@@ -303,6 +303,7 @@ fn offline_live_and_reset_preserve_messages_and_terminal_state() {
         .iter()
         .zip(live.session().messages())
     {
+        assert_eq!(a.source_spans, b.source_spans);
         assert_eq!(
             (&a.bytes, a.direction, a.stream_offset, &a.detail),
             (&b.bytes, b.direction, b.stream_offset, &b.detail)
@@ -338,7 +339,8 @@ fn offline_live_and_reset_preserve_messages_and_terminal_state() {
     live.run_offline(source(vec![udp])).unwrap();
     assert_eq!(live.session().message(MessageId(1)).unwrap().flow_id, None);
     live.reset_session();
-    live.set_protocol(live.registry().get("CHAT").unwrap());
+    live.set_protocol(live.registry().get("CHAT").unwrap())
+        .unwrap();
     live.run_offline(source(chat_frames(1))).unwrap();
     assert_eq!(
         live.session().message(MessageId(1)).unwrap().protocol,
@@ -480,4 +482,104 @@ fn idle_expiry_precedes_capacity_eviction() {
         TcpFlowState::Closed(CloseReason::IdleTimeout)
     );
     assert!(!engine.summary().has_errors());
+}
+
+#[test]
+fn window_counts_survive_eviction_without_renumbering_or_capture_loss() {
+    use packet_core::LookupError;
+    for limit in [0, 1, 3] {
+        let mut engine = chat_engine();
+        engine.set_history_limit(limit).unwrap();
+        let mut frames = chat_frames(6);
+        frames[5].id = PacketId(12);
+        frames[6].id = PacketId(13);
+        let (mut engine, report) = joined(
+            run_live(
+                source(frames),
+                engine,
+                Arc::new(AtomicBool::new(false)),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let session = engine.session();
+        assert!(!report.has_loss());
+        assert_eq!(report.processed, 7);
+        assert_eq!(session.message_count(), 6);
+        assert_eq!(session.messages().len(), limit);
+        assert_eq!(session.packets().len(), limit);
+        assert_eq!(session.decoded_all().len(), limit);
+        assert_eq!(session.history_evictions().packets, 7 - limit);
+        assert_eq!(session.history_evictions().messages, 6 - limit);
+        assert_eq!(session.history_evictions().flows, usize::from(limit == 0));
+        assert_eq!(session.finished_flows().count(), limit.min(1));
+        assert!(!session.has_stream_data(FlowId(1)));
+        assert_eq!(
+            session.lookup_packet(PacketId(1)).unwrap_err(),
+            LookupError::Evicted
+        );
+        assert_eq!(
+            session.lookup_message(MessageId(1)).unwrap_err(),
+            LookupError::Evicted
+        );
+        assert_eq!(
+            session.lookup_message(MessageId(7)).unwrap_err(),
+            LookupError::NotFound
+        );
+        assert_eq!(
+            session.lookup_packet(PacketId(0)).unwrap_err(),
+            LookupError::NotFound
+        );
+        if limit > 0 {
+            assert_eq!(
+                session.lookup_message(MessageId(6)).unwrap().source_spans[0].packet_id,
+                PacketId(7)
+            );
+            assert_eq!(session.source_packet_id(PacketId(7)), Some(PacketId(13)));
+        }
+        assert!(!engine.summary().has_errors());
+        assert_eq!(engine.summary().pending, 0);
+        assert!(engine.reanalyze_protocol(CHAT, "test").is_err());
+        engine.reset_session();
+        engine.run_offline(source(chat_frames(1))).unwrap();
+        assert_eq!(engine.session().packet_count(), 2);
+        assert_eq!(engine.session().packets().len(), 2.min(limit));
+    }
+}
+
+#[test]
+fn streaming_writer_receives_incremental_batches_and_can_stop_early() {
+    let mut engine = chat_engine();
+    let mut batches = Vec::new();
+    let result = engine.run_offline_streaming(source(chat_frames(5)), |batch| {
+        let session = batch.session();
+        assert_eq!(session.packets().len(), 1);
+        batches.push((session.packet_count(), session.messages().len()));
+        if session.message_count() == 2 {
+            return Err(packet_core::CoreError::Live("write failed".into()));
+        }
+        Ok(())
+    });
+    assert!(result.unwrap_err().to_string().contains("write failed"));
+    assert_eq!(batches, [(1, 0), (2, 1), (3, 1)]);
+    assert_eq!(engine.session().packet_count(), 3);
+}
+
+#[test]
+fn evicted_parse_and_decode_failures_still_affect_the_run() {
+    let mut engine = chat_engine();
+    engine.set_history_limit(0).unwrap();
+    let mut frames = chat_frames(1);
+    let mut data = frames[1].data.to_vec();
+    data[24] ^= 1;
+    data[60..64].copy_from_slice(&9999u32.to_le_bytes());
+    frames[1].data = data.into();
+    engine.run_offline(source(frames)).unwrap();
+    let summary = engine.summary();
+    assert_eq!(summary.bad_checksum, 1);
+    assert_eq!(summary.failed + summary.partial, 1);
+    assert_eq!(summary.messages, 1);
+    assert!(summary.has_errors());
+    assert!(engine.session().messages().is_empty());
 }

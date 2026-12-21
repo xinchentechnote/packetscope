@@ -49,6 +49,7 @@ pub fn message_to_json_line(msg: &DecodedMessage) -> Result<String, StorageError
         "status": msg.status.to_string(),
         "frame_len": msg.frame_len,
         "stream_offset": msg.stream_offset,
+        "source_spans": crate::json::Sources(&msg.source_spans),
         "source_packets": {
             "first": msg.source_packets.first.0,
             "last": msg.source_packets.last.0,
@@ -81,6 +82,7 @@ mod tests {
             status: ParseStatus::Ok,
             frame_len: 64,
             stream_offset: 128,
+            source_spans: Default::default(),
             source_packets: PacketSpan {
                 first: packet_model::PacketId(3),
                 last: packet_model::PacketId(5),

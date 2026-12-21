@@ -42,7 +42,7 @@
   **端到端闭环：跨 segment 拆分的消息经重组+framing+DSL 解析完整还原**；
   fuzz targets ×4（dsl_parse / field_program / decode / offline_reader）；
   interpreter 基线 808ns/消息（29B）
-- ✅ **P5.1 离线分析、P5.2 实时可靠性本地验收通过**。下一阶段为 P5.3 字段来源追溯、流式输出和内存上限，见[从需求到实现的优化计划](optimization-plan.md)。
+- ✅ **P5.1 离线分析、P5.2 实时可靠性本地验收通过**。P5.3 字段来源追溯、流式输出和缓冲上限本地验收通过。见[从需求到实现的优化计划](optimization-plan.md)。
 - ⬜ P6 协议分析平台、P7 GUI 待启动
 
 ## 阶段详情
@@ -126,6 +126,19 @@ cargo test --locked -p packet-integration --test p3_tcp_streams
 - 两次 50,000 包压力测试中，开启调试断言时处理 21,010 包、队列丢弃 28,990 包，关闭断言时分别为 16,197 和 33,803。两次均无已处理却无法查询的包。具体分配受线程调度影响。
 - [回环实抓](../scripts/check-live.py)使用 release 二进制和本机 IPv6 UDP。macOS 的 `lo0` 与断开外部网络的 Debian ARM64 容器的 `lo` 均交付、处理、回读各 10 包，队列丢包为 0。空闲超时和 Ctrl-C 均正常退出，回读各 0 包。另测 macOS IPv4 回环时，10 包均报告头校验异常并返回 2。
 - Windows x86_64 MSVC 仅完成 CLI 和内核关闭默认 feature 的交叉编译检查，包含测试代码。未在 Windows 本机运行，未触发远端 CI 或发布。
+
+### P5.3 可追溯、可控的内核 ✅（2026-12-21）
+
+| 任务 | 已验证行为 | 可复查的实现和测试 |
+| --- | --- | --- |
+| T10 字段来源与协议版本 | 包 1、3 组成的帧不误选另一连接的包 2。跨包字段、多帧、重传、乱序填洞、缺口恢复及 UDP 均可回读原始字节。新会话重跑同名新版本协议后，旧消息仍按原实例延迟解析 | [双向定位](../crates/packet-core/tests/provenance.rs)、[逐字节属性测试](../crates/packet-reassembly/tests/reassembly_props.rs) |
+| T11 分离计算与存储 | 引擎独立解码。JSON 默认逐包写出，EOF 按流 ID 清算。九组输入与完整模式的输出、诊断、摘要及退出码一致。读入失败保护已有文件。窗口淘汰不复用 ID，不抹除错误和统计 | [CLI 对照](../crates/packet-cli/tests/offline.rs)、[实时窗口](../crates/packet-core/tests/live_pipeline.rs) |
+| T12 全局预算与优化 | 限制乱序、分帧、来源及相关元数据，窗口历史单独控制。小预算触发提前清算，诊断达到上限仍保留省略数及异常退出码。去除逐字段临时字节复制、JSON 中间对象树和重复流快照 | [资源计量](../crates/packet-core/src/engine.rs)、[直接写出](../crates/packet-storage/src/json.rs)、[性能记录](performance.md) |
+
+- 工作区默认配置 291 项、关闭默认 feature 289 项测试通过，两种配置均通过 Clippy。C01–C13 回归通过。Linux 与 Windows x86_64 仅交叉检查关闭默认 feature 的 CLI、内核、测试和样例代码。
+- macOS ARM64 release 实测，10 万到 100 万条 CHAT 的流式峰值 RSS 中位数从 4.52 MiB 增至 4.89 MiB。100 万条吞吐约 50.4 万条/秒。单连接、短连接、重叠乱序和单包多帧均已记录三轮样本。
+- macOS IPv6 回环长测 30 分钟，共处理 36,002 包并解析 1,800,001 条消息，后 5 分钟与第 6–10 分钟 RSS 中位数之比为 1.0220。最终构建独立复测 10 分钟，解析 600,001 条消息。两次队列、内核和网卡丢包均为 0。另用 UDP 实抓验证 10 包停止、回读、空闲超时和 Ctrl-C。
+- 只读观察样例验证包入库、消息摘要和流关闭通知及会话查询。历史已释放时，重新分析需打开原始文件。尚未冻结 P7 的 GUI 接口。
 
 ### P6 协议分析平台 ⬜
 

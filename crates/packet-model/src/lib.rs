@@ -33,5 +33,5 @@ pub use message::{
     ParseStatus,
 };
 pub use net::{Direction, FlowKey, IpEndpoint};
-pub use packet::{CapturedPacket, PacketSpan};
+pub use packet::{BufferUsage, CapturedPacket, PacketOrigin, PacketSpan, SourceSpan};
 pub use time::{CivilTime, Timestamp, TimestampResolution};

@@ -11,6 +11,8 @@
 //! 字段树完整序列化分别在 Phase 2/5 交付。
 
 pub mod export;
+mod json;
+pub use json::write_analysis_json;
 pub mod pcap_writer;
 
 pub use export::{ExportFormat, StorageError, message_to_json_line};

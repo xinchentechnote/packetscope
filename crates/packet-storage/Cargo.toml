@@ -9,6 +9,7 @@ authors.workspace = true
 packet-model = { workspace = true }
 bytes = { workspace = true }
 smol_str = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 

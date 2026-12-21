@@ -70,6 +70,8 @@ fn capture(args: crate::args::CaptureArgs, config: Config) -> Result<u8> {
         load_schema(&mut engine, &path)?;
     }
 
+    engine.set_history_limit(args.history_limit)?;
+
     // Ctrl-C → stop 信号
     let stop = Arc::new(AtomicBool::new(false));
     {
@@ -118,16 +120,18 @@ fn capture(args: crate::args::CaptureArgs, config: Config) -> Result<u8> {
         if elapsed > last {
             last = elapsed;
             eprintln!(
-                "[{elapsed:>4}s] delivered={} processed={} flows={} messages={} qdrop={}",
+                "[{elapsed:>4}s] delivered={} processed={} flows={} messages={} qdrop={} active_flows={} buffered_bytes={}",
                 counters.delivered.load(Ordering::Relaxed),
                 counters.processed.load(Ordering::Relaxed),
                 counters.flows_closed.load(Ordering::Relaxed),
                 counters.messages.load(Ordering::Relaxed),
-                counters.queue_dropped.load(Ordering::Relaxed)
+                counters.queue_dropped.load(Ordering::Relaxed),
+                counters.active_flows.load(Ordering::Relaxed),
+                counters.buffered_bytes.load(Ordering::Relaxed)
             );
         }
     }
-    let (mut engine, report) = run.join_with_report()?;
+    let (engine, report) = run.join_with_report()?;
     let count = |n: Option<u64>| n.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into());
     eprintln!(
         "抓包结束 delivered={} processed={} qdrop={} kernel_drop={} interface_drop={} flows={} messages={}",
@@ -142,7 +146,11 @@ fn capture(args: crate::args::CaptureArgs, config: Config) -> Result<u8> {
     if let Some(out) = &sink {
         eprintln!("已保存 {} 包到 {}", report.delivered, out.display());
     }
-    parse_details(&mut engine)?;
+    let evicted = engine.session().history_evictions();
+    eprintln!(
+        "历史窗口淘汰 packets={} messages={} flows={}",
+        evicted.packets, evicted.messages, evicted.flows
+    );
     let summary = engine.summary();
     print_diagnostics(&summary);
     Ok(if report.has_loss() || summary.has_errors() {
@@ -186,12 +194,12 @@ fn stream(args: crate::args::StreamArgs, config: Config) -> Result<u8> {
                 let chunks = session.stream_chunks(flow_id, *dir);
                 for c in chunks {
                     println!(
-                        "{{\"flow\":{},\"dir\":\"{}\",\"offset\":{},\"len\":{},\"packets\":\"{}\"}}",
-                        flow_id.0,
-                        dir.label(),
-                        c.stream_offset,
-                        c.bytes.len(),
-                        c.packets
+                        "{}",
+                        serde_json::json!({
+                            "flow": flow_id.0, "dir": dir.label(), "offset": c.stream_offset,
+                            "len": c.bytes.len(), "packets": c.packets.to_string(),
+                            "packet_id": c.packets.first.0, "packet_offset": c.packet_offset,
+                        })
                     );
                 }
             }
@@ -330,13 +338,25 @@ fn analyze(args: crate::args::AnalyzeArgs, config: Config) -> Result<u8> {
         load_schema(&mut engine, &path)?;
     }
     let source = packet_capture::open_offline(&args.input)?;
-    engine.run_offline(source)?;
-    parse_details(&mut engine)?;
-    let summary = engine.summary();
-    // 两个文件先全部写入并刷新，再逐个原子替换。stdout 不可回滚。
+    // 文件使用临时文件，直到读取、解析和刷新全部成功。stdout 不可回滚。
     let results = write_output(output.as_deref(), |out| {
-        write_analysis(out, &engine, args.format)
+        if args.format == crate::args::ListFormat::Json && !args.retain_all {
+            let mut first = true;
+            engine.run_offline_streaming(source, |batch| {
+                write_analysis(out, batch, args.format)?;
+                if first && (!batch.has_protocol() || !batch.session().messages().is_empty()) {
+                    out.flush()?;
+                    first = false;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+        } else {
+            engine.run_offline(source)?;
+            parse_details(&mut engine)?;
+            write_analysis(out, &engine, args.format)
+        }
     })?;
+    let summary = engine.summary();
     if let Some(path) = stats {
         let file = write_temp(&path, |out| {
             serde_json::to_writer_pretty(&mut *out, &summary)?;
@@ -376,6 +396,12 @@ fn print_diagnostics(summary: &packet_core::RunSummary<'_>) {
             issue.code, issue.flow_id, issue.direction, issue.reason
         );
     }
+    if summary.omitted_stream_issues != 0 {
+        eprintln!(
+            "流诊断达到上限，另有 {} 条未展示",
+            summary.omitted_stream_issues
+        );
+    }
     if let Some(t) = &summary.unmatched_transport {
         eprintln!("未匹配传输层 {t}");
     }
@@ -389,7 +415,7 @@ fn print_diagnostics(summary: &packet_core::RunSummary<'_>) {
         summary.truncated,
         summary.bad_checksum,
         summary.skipped_transport,
-        summary.stream_issues.len()
+        summary.stream_issues.len() + summary.omitted_stream_issues
     );
 }
 
@@ -475,33 +501,7 @@ fn write_analysis(
         }
         (ListFormat::Json, true) => {
             for m in session.messages() {
-                let mut obj = serde_json::json!({
-                    "no": m.id.0,
-                    "flow_id": m.flow_id.map(|f| f.0),
-                    "direction": m.direction.map(|d| d.label()),
-                    "source_packets": [m.source_packets.first.0, m.source_packets.last.0],
-                    "timestamp": m.timestamp.to_string(),
-                    "protocol": m.protocol.as_str(),
-                    "message_type": m.message_type,
-                    "type_name": m.type_name.as_deref(),
-                    "status": m.status.to_string(),
-                    "frame_len": m.frame_len,
-                    "stream_offset": m.stream_offset,
-                });
-                match &m.detail {
-                    MessageDetail::Parsed(tree) => obj["fields"] = fields_to_json(&tree.fields),
-                    MessageDetail::Failed(e) => {
-                        obj["error"] = serde_json::json!({
-                            "stage": e.stage.to_string(),
-                            "offset": e.offset,
-                            "message": e.message.as_str(),
-                            "recovered": e.recovered,
-                            "span": e.span,
-                        })
-                    }
-                    MessageDetail::NotParsed => {}
-                }
-                writeln!(out, "{obj}")?;
+                packet_core::export::write_analysis_json(&mut *out, m)?;
             }
         }
         (ListFormat::Text, false) => {
@@ -518,7 +518,7 @@ fn write_analysis(
                 writeln!(
                     out,
                     "{}",
-                    packet_json_value(i as u64 + 1, p, &session.decoded_all()[i])
+                    packet_json_value(p.id.0, p, &session.decoded_all()[i])
                 )?;
             }
         }
@@ -537,58 +537,6 @@ fn write_analysis(
         )?;
     }
     Ok(())
-}
-
-/// 字段树 → JSON（analyze --format json）。
-fn fields_to_json(fields: &[packet_model::DecodedField]) -> serde_json::Value {
-    serde_json::Value::Array(
-        fields
-            .iter()
-            .map(|f| {
-                let mut obj = serde_json::json!({
-                    "name": f.name.as_str(),
-                    "path": f.qualified_path(),
-                    "offset": f.offset,
-                    "length": f.length,
-                    "status": match &f.status {
-                        packet_model::FieldStatus::Ok => "ok",
-                        packet_model::FieldStatus::Truncated => "truncated",
-                        packet_model::FieldStatus::Invalid(_) => "invalid",
-                        packet_model::FieldStatus::ChecksumMismatch => "checksum-mismatch",
-                    },
-                });
-                if let packet_model::FieldStatus::Invalid(m) = &f.status {
-                    obj["message"] = serde_json::json!(m.as_str());
-                }
-                obj["value"] = match &f.value {
-                    packet_model::FieldValue::U8(v) => serde_json::json!(v),
-                    packet_model::FieldValue::U16(v) => serde_json::json!(v),
-                    packet_model::FieldValue::U32(v) => serde_json::json!(v),
-                    packet_model::FieldValue::U64(v) => serde_json::json!(v),
-                    packet_model::FieldValue::I8(v) => serde_json::json!(v),
-                    packet_model::FieldValue::I16(v) => serde_json::json!(v),
-                    packet_model::FieldValue::I32(v) => serde_json::json!(v),
-                    packet_model::FieldValue::I64(v) => serde_json::json!(v),
-                    packet_model::FieldValue::F32(v) => serde_json::json!(v),
-                    packet_model::FieldValue::F64(v) => serde_json::json!(v),
-                    packet_model::FieldValue::Str(s) => serde_json::json!(s),
-                    packet_model::FieldValue::Bool(b) => serde_json::json!(b),
-                    packet_model::FieldValue::Enum {
-                        type_name, variant, ..
-                    } => {
-                        serde_json::json!(format!("{type_name}::{}", variant.as_str()))
-                    }
-                    packet_model::FieldValue::Raw(_) | packet_model::FieldValue::Null => {
-                        serde_json::json!(null)
-                    }
-                };
-                if !f.children.is_empty() {
-                    obj["children"] = fields_to_json(&f.children);
-                }
-                obj
-            })
-            .collect(),
-    )
 }
 
 /// 缩进打印字段树（analyze --format text 的消息详情）。

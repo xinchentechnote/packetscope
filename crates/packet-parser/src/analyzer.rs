@@ -283,6 +283,8 @@ mod tests {
             bytes,
             stream_offset: 0,
             packets: PacketSpan::single(PacketId(1)),
+            timestamp: None,
+            source_spans: Default::default(),
         }
     }
 

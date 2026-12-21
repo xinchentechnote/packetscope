@@ -94,7 +94,7 @@ fn run_range(
                     record_truncated(ctx, name, ctx.offset, w);
                     return Err(truncated_failure(ctx));
                 };
-                let value = read_scalar_value(*ft, &raw, *endian);
+                let value = read_scalar_value(*ft, raw, *endian);
                 let status = check_constraint(constraint, &value);
                 if status == FieldStatus::Ok
                     && let Some(v) = value.as_u64()
@@ -127,7 +127,7 @@ fn run_range(
                     record_truncated(ctx, name, ctx.offset, w);
                     return Err(truncated_failure(ctx));
                 };
-                let raw_value = read_scalar_value(*base, &raw, *endian);
+                let raw_value = read_scalar_value(*base, raw, *endian);
                 let variant = schema_enums
                     .get(enum_name)
                     .and_then(|e| {
@@ -170,7 +170,7 @@ fn run_range(
                     record_truncated(ctx, name, ctx.offset, l);
                     return Err(truncated_failure(ctx));
                 };
-                let value = FieldValue::Str(strip_pad(&raw, *pad));
+                let value = FieldValue::Str(strip_pad(raw, *pad));
                 let (off, path) = (ctx.offset, ctx.path_of(name));
                 ctx.fields.push(DecodedField {
                     name: SmolStr::from(name.as_str()),
@@ -196,7 +196,7 @@ fn run_range(
                             record_truncated(ctx, &format!("{name}_len"), ctx.offset, w);
                             return Err(truncated_failure(ctx));
                         };
-                        let v = read_scalar_value(width_to_ft(*width), &prefix_raw, *endian);
+                        let v = read_scalar_value(width_to_ft(*width), prefix_raw, *endian);
                         let n = v.as_u64().unwrap_or(0) as usize;
                         // 合成字段 <name>_len（规格 D3）
                         let (off, path) = (ctx.offset, ctx.path_of(&format!("{name}_len")));
@@ -227,7 +227,7 @@ fn run_range(
                     record_truncated(ctx, name, ctx.offset, str_len);
                     return Err(truncated_failure(ctx));
                 };
-                let value = String::from_utf8_lossy(&raw).to_string();
+                let value = String::from_utf8_lossy(raw).into_owned();
                 let (off, path) = (ctx.offset, ctx.path_of(name));
                 ctx.fields.push(DecodedField {
                     name: SmolStr::from(name.as_str()),
@@ -280,7 +280,7 @@ fn run_range(
                     record_truncated(ctx, name, ctx.offset, w);
                     return Err(truncated_failure(ctx));
                 };
-                let container_value = read_scalar_value(*container, &raw, Endian::Big);
+                let container_value = read_scalar_value(*container, raw, Endian::Big);
                 let container_u64 = container_value.as_u64().unwrap_or(0);
                 let mut children = Vec::new();
                 let mut bit_cursor = if *lsb_first { 0u32 } else { w as u32 * 8 };
@@ -338,7 +338,7 @@ fn run_range(
                     record_truncated(ctx, name, ctx.offset, w);
                     return Err(truncated_failure(ctx));
                 };
-                let expected = read_scalar_value(width_to_ft(*width), &raw, *endian);
+                let expected = read_scalar_value(width_to_ft(*width), raw, *endian);
                 let (start, end) = match coverage {
                     Coverage::All => (0, ctx.offset),
                     Coverage::From(s) => (*s, ctx.offset),
@@ -394,7 +394,7 @@ fn run_range(
                             record_truncated(ctx, &format!("{name}_count"), ctx.offset, w);
                             return Err(truncated_failure(ctx));
                         };
-                        let v = read_scalar_value(width_to_ft(*width), &prefix_raw, *endian);
+                        let v = read_scalar_value(width_to_ft(*width), prefix_raw, *endian);
                         let count = v.as_u64().unwrap_or(0);
                         let (off, path) = (ctx.offset, ctx.path_of(&format!("{name}_count")));
                         ctx.fields.push(DecodedField {
@@ -554,9 +554,9 @@ impl Ctx<'_> {
     }
 }
 
-fn take(ctx: &mut Ctx, n: usize) -> Option<Vec<u8>> {
+fn take<'a>(ctx: &Ctx<'a>, n: usize) -> Option<&'a [u8]> {
     let start = ctx.offset as usize;
-    Some(ctx.frame.get(start..start.checked_add(n)?)?.to_vec())
+    ctx.frame.get(start..start.checked_add(n)?)
 }
 
 fn frame_slice(frame: &Bytes, offset: u32, len: usize) -> Bytes {

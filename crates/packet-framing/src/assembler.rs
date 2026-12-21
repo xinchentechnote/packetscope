@@ -6,7 +6,16 @@
 
 use bytes::{Bytes, BytesMut};
 
-use packet_model::{PacketId, PacketSpan};
+use crate::framer::{FramedMessage, source_span};
+use packet_model::{PacketId, PacketSpan, SourceSpan};
+use std::collections::VecDeque;
+
+struct BufferedSpan {
+    end: u64,
+    packets: PacketSpan,
+    source: Option<SourceSpan>,
+    timestamp: Option<packet_model::Timestamp>,
+}
 
 /// 流装配器。
 pub struct StreamAssembler {
@@ -14,10 +23,8 @@ pub struct StreamAssembler {
     pending: BytesMut,
     /// `pending` 起始的流偏移。
     next_offset: u64,
-    /// 贡献报文区间表：`(起始流偏移, 结束流偏移(不含), PacketSpan)`，按序。
-    spans: Vec<(u64, u64, PacketSpan)>,
-    /// 已消费到的流偏移（spans 清理游标）。
-    consumed_offset: u64,
+    /// 仅保留仍有未消费字节的来源。头部片段可能已部分切帧或跳过。
+    spans: VecDeque<BufferedSpan>,
     discarded: usize,
     /// 单帧 hard cap（超限即报错重同步的依据由 Framer 决定）。
     pub max_frame_len: u32,
@@ -28,8 +35,7 @@ impl StreamAssembler {
         Self {
             pending: BytesMut::new(),
             next_offset: 0,
-            spans: Vec::new(),
-            consumed_offset: 0,
+            spans: VecDeque::new(),
             discarded: 0,
             max_frame_len,
         }
@@ -45,6 +51,13 @@ impl StreamAssembler {
         self.pending.len()
     }
 
+    pub(crate) fn buffer_usage(&self) -> packet_model::BufferUsage {
+        packet_model::BufferUsage {
+            payload: self.pending.len(),
+            metadata: self.spans.len() * std::mem::size_of::<BufferedSpan>(),
+        }
+    }
+
     /// 装配缓冲的只读视图。
     pub fn buffered(&self) -> &[u8] {
         &self.pending
@@ -55,17 +68,36 @@ impl StreamAssembler {
     /// 追加超限（> max_frame_len 的 2 倍，无帧可出时的无界增长防御）
     /// 返回 false —— Framer 据此报错重同步。
     pub fn push(&mut self, at: u64, data: &[u8], span: PacketSpan) -> bool {
+        self.push_at(at, data, span, None)
+    }
+
+    pub fn push_at(
+        &mut self,
+        at: u64,
+        data: &[u8],
+        span: PacketSpan,
+        origin: Option<packet_model::PacketOrigin>,
+    ) -> bool {
         let cap = (self.max_frame_len as usize)
             .saturating_mul(2)
             .max(1024 * 1024);
         if self.next_offset.checked_add(self.pending.len() as u64) != Some(at)
+            || at.checked_add(data.len() as u64).is_none()
             || self.pending.len().saturating_add(data.len()) > cap
         {
             self.discarded += self.pending.len() + data.len();
             self.reset_at(at.saturating_add(data.len() as u64));
             return false;
         }
-        self.spans.push((at, at + data.len() as u64, span));
+        if data.is_empty() {
+            return true;
+        }
+        self.spans.push_back(BufferedSpan {
+            end: at + data.len() as u64,
+            packets: span,
+            source: source_span(span, origin.map(|p| p.offset), at, data.len()),
+            timestamp: origin.map(|p| p.timestamp),
+        });
         self.pending.extend_from_slice(data);
         true
     }
@@ -90,39 +122,48 @@ impl StreamAssembler {
     /// 切出前 `len` 字节为一帧（区间合并 + 缓冲推进）。
     /// 返回 `(帧字节, 帧起始流偏移, PacketSpan)`。
     pub fn emit(&mut self, len: usize) -> (Bytes, u64, PacketSpan) {
+        let frame = self.emit_frame(len);
+        (frame.bytes, frame.stream_offset, frame.packets)
+    }
+
+    /// 按实际消费范围裁剪来源。一个包可以跨帧，空帧只保留分隔符所在包的粗定位。
+    pub fn emit_frame(&mut self, len: usize) -> FramedMessage {
         let start = self.next_offset;
-        let end = start + len as u64;
         let bytes = self.pending.split_to(len).freeze();
-        self.next_offset = end;
-        // 合并区间：与 [start, end) 相交的 spans
-        let mut span: Option<PacketSpan> = None;
-        let mut i = 0usize;
-        while i < self.spans.len() {
-            let (s, e, ps) = self.spans[i];
-            if e <= self.consumed_offset.max(start) {
-                // 完全在已消费区之前的陈旧记录
-                self.spans.remove(i);
-                continue;
+        let end = start + len as u64;
+        let mut packets = self
+            .spans
+            .front()
+            .map(|s| s.packets)
+            .unwrap_or(PacketSpan::single(PacketId(0)));
+        let mut timestamp = None;
+        let mut sources = Vec::new();
+        while let Some(span) = self.spans.front() {
+            packets.first = packets.first.min(span.packets.first);
+            if span.packets.last >= packets.last {
+                timestamp = span.timestamp;
+                packets.last = span.packets.last;
             }
-            if s < end {
-                span = Some(match span {
-                    Some(acc) => PacketSpan {
-                        first: acc.first.min(ps.first),
-                        last: acc.last.max(ps.last),
-                    },
-                    None => ps,
-                });
-                if e <= end {
-                    self.spans.remove(i);
-                    continue;
-                }
+            if let Some(source) = span.source.and_then(|s| s.intersect(start..end)) {
+                sources.push(source);
             }
-            i += 1;
+            if span.end > end {
+                break;
+            }
+            let done = span.end == end;
+            self.spans.pop_front();
+            if done {
+                break;
+            }
         }
-        self.consumed_offset = end;
-        // 区间缺失兜底（push 总是带 span；防御分支）
-        let span = span.unwrap_or(PacketSpan::single(PacketId(0)));
-        (bytes, start, span)
+        self.next_offset = end;
+        FramedMessage {
+            bytes,
+            stream_offset: start,
+            packets,
+            timestamp,
+            source_spans: sources.into(),
+        }
     }
 
     /// 重同步：丢弃全部缓冲（Framer 决定丢弃多少字节的更高层语义）。
@@ -134,7 +175,6 @@ impl StreamAssembler {
         self.pending.clear();
         self.spans.clear();
         self.next_offset = at;
-        self.consumed_offset = at;
     }
 
     /// 从缓冲头部丢弃 `n` 字节（重同步跳过）。
@@ -142,9 +182,12 @@ impl StreamAssembler {
         let take = n.min(self.pending.len());
         let _ = self.pending.split_to(take);
         self.next_offset += take as u64;
-        let expired = self
+        while self
             .spans
-            .partition_point(|(_, end, _)| *end <= self.next_offset);
-        self.spans.drain(..expired);
+            .front()
+            .is_some_and(|s| s.end <= self.next_offset)
+        {
+            self.spans.pop_front();
+        }
     }
 }

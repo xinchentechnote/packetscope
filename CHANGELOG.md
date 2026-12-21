@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### 字段追溯与资源控制
+
+- `analyze --format json` 默认边读边写。使用 `--retain-all` 可先保留完整会话。文件输出保持临时写入与原子替换，stdout 可能在输入报错前已写出一部分记录。
+- 协议消息新增 `protocol_version` 和 `source_spans`。按流偏移记录实际贡献的原始报文区间，排除交错连接、重传裁剪和分隔符。修复 IPv4 和 UDP 声明长度以外的数据被当作载荷的问题。
+- `capture` 的历史窗口默认各保留 1024 个报文、消息和已关闭流，可用 `--history-limit` 调整。新增 `max_buffered_bytes` 和 `max_stream_issues`，达到诊断明细上限后继续统计省略数量。
+- Rust 调用方可用 `reanalyze_protocol` 在独立会话重跑。非空会话切换协议将返回错误。报文解码移到引擎，消息和报文集合访问器返回当前保留的双端队列，累计数通过各自的计数方法读取。
+
 ### 离线与实时分析
 
 - 修复重叠填洞、服务端乱序和活跃连接被提前关闭的问题。流缺口和残帧可在 `analyze --summary` 查看，`-o` 支持文本与 JSON Lines。

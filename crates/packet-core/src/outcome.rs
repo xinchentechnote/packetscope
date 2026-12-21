@@ -1,6 +1,6 @@
 //! 与输出格式无关的运行诊断。流偏移和字段的消息内偏移分开记录。
 use crate::Session;
-use packet_model::{DecodedField, Direction, FieldStatus, FlowId, ParseStatus};
+use packet_model::{DecodedField, Direction, FieldStatus, FlowId};
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -89,7 +89,33 @@ impl StreamIssue {
         );
         issue.expected = frame.expected;
         issue.received = Some(frame.received);
+        issue.end_offset = frame.stream_offset.checked_add(frame.received as u64);
         issue
+    }
+}
+
+/// 只保留前 N 条，避免持续错误流量耗尽历史空间。
+pub(crate) struct IssueLog {
+    records: Vec<StreamIssue>,
+    limit: usize,
+    omitted: usize,
+}
+
+impl IssueLog {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            records: Vec::new(),
+            limit,
+            omitted: 0,
+        }
+    }
+
+    pub fn push(&mut self, issue: StreamIssue) {
+        if self.records.len() < self.limit {
+            self.records.push(issue);
+        } else {
+            self.omitted += 1;
+        }
     }
 }
 
@@ -105,25 +131,26 @@ pub struct RunSummary<'a> {
     pub skipped_transport: usize,
     pub unmatched_transport: Option<String>,
     pub stream_issues: &'a [StreamIssue],
+    pub omitted_stream_issues: usize,
 }
 
 impl<'a> RunSummary<'a> {
     pub(crate) fn new(
         session: &Session,
-        issues: &'a [StreamIssue],
+        issues: &'a IssueLog,
         protocol: Option<packet_dsl::Transport>,
         matched: usize,
     ) -> Self {
         let (truncated, bad_checksum, _) = session.issue_stats();
         let packets = session.packet_count();
-        let mut summary = Self {
+        Self {
             packets,
             messages: session.message_count(),
             truncated,
             bad_checksum,
-            partial: 0,
-            failed: 0,
-            pending: 0,
+            partial: session.counts.partial,
+            failed: session.counts.failed,
+            pending: session.counts.pending,
             skipped_transport: if protocol.is_some() {
                 packets.saturating_sub(matched)
             } else {
@@ -132,22 +159,15 @@ impl<'a> RunSummary<'a> {
             unmatched_transport: protocol
                 .filter(|_| packets != 0 && matched == 0)
                 .map(|t| t.to_string()),
-            stream_issues: issues,
-        };
-        for m in session.messages() {
-            match m.status {
-                ParseStatus::Partial => summary.partial += 1,
-                ParseStatus::Failed => summary.failed += 1,
-                ParseStatus::Pending => summary.pending += 1,
-                ParseStatus::Ok => {}
-            }
+            stream_issues: &issues.records,
+            omitted_stream_issues: issues.omitted,
         }
-        summary
     }
 
     pub fn has_errors(&self) -> bool {
         self.truncated + self.bad_checksum + self.partial + self.failed > 0
             || self.unmatched_transport.is_some()
+            || self.omitted_stream_issues > 0
             || !self.stream_issues.is_empty()
     }
 }

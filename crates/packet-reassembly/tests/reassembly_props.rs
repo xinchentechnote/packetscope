@@ -163,12 +163,12 @@ proptest! {
             let pkt = PacketId(i as u64 + 1);
             let mut mismatch = None;
             for (offset, &value) in (start..).zip(&data) {
-                let (original, _) = *expected.entry(offset).or_insert((value, pkt));
+                let (original, _, _) = *expected.entry(offset).or_insert((value, pkt, Some(54 + offset - start)));
                 if offset >= next && original != value {
                     mismatch.get_or_insert(offset as u64);
                 }
             }
-            let batch = b.on_segment(anchor.wrapping_add(start as u32), Bytes::from(data), pkt, TS);
+            let batch = b.on_segment_at(anchor.wrapping_add(start as u32), Bytes::from(data), pkt, Some(packet_model::PacketOrigin { offset:54, timestamp:TS }));
             let actual_mismatch = batch.iter().find_map(|e| match e {
                 ReassemblyEvent::SegmentFlag { kind: SegmentFlagKind::OverlapMismatch, stream_offset, .. } => Some(*stream_offset),
                 _ => None,
@@ -182,10 +182,10 @@ proptest! {
         events.extend(b.on_idle_timeout());
         let mut reference = expected.into_iter();
         for event in events {
-            if let ReassemblyEvent::Data {stream_offset, bytes, packets, start_seq} = event {
+            if let ReassemblyEvent::Data {stream_offset, bytes, packets, start_seq, origin} = event {
                 prop_assert_eq!(start_seq, anchor.wrapping_add(stream_offset as u32));
                 for (i, &value) in bytes.iter().enumerate() {
-                    prop_assert_eq!(reference.next(), Some((stream_offset as usize + i, (value, packets.first))));
+                    prop_assert_eq!(reference.next(), Some((stream_offset as usize + i, (value, packets.first, origin.map(|p| p.offset as usize + i)))));
                 }
             }
         }

@@ -4,6 +4,7 @@
 
 use packet_decode::{DecodeIssue, DecodedLayers, IpLayer, TransportLayer};
 use packet_model::CapturedPacket;
+pub use packet_storage::write_analysis_json;
 
 /// 一行 Packet List 的单元格文本（与 GUI 列一一对应）。
 pub struct PacketRow {

@@ -7,20 +7,39 @@ use packet_decode::TransportLayer;
 
 use crate::config::Config;
 use crate::error::CoreError;
-use crate::session::{Session, StreamChunk};
-use crate::{RunSummary, StreamIssue};
+use crate::outcome::IssueLog;
+use crate::session::{Retention, Session, StreamChunk};
+use crate::{RunSummary, SessionEvent, StreamIssue};
 use packet_capture::CaptureSource;
 use packet_flow::{FlowEngine, FlowEvent};
 use packet_framing::{GapSpan, MessageFramer, ResyncAction};
+use packet_model::BufferUsage;
 use packet_model::{Direction, FlowId, IpEndpoint, MessageId};
 
 use packet_parser::{ProtocolAnalyzer, ProtocolRegistry};
 use smol_str::SmolStr;
 
+type Observer = Box<dyn FnMut(&Session, SessionEvent) + Send>;
+
 struct StreamDecoder {
     framer: Box<dyn MessageFramer>,
     // None 表示没有可验证的后续边界，原始 chunk 仍入库。
     resume: Option<u64>,
+}
+
+/// 活跃流的逻辑缓冲与索引估算。索引条目另受 max_flows 约束。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResourceUsage {
+    pub active_flows: usize,
+    pub pending: BufferUsage,
+    pub framing: BufferUsage,
+    pub index_bytes: usize,
+}
+
+impl ResourceUsage {
+    pub fn buffered_bytes(self) -> usize {
+        self.pending.total().saturating_add(self.framing.total())
+    }
 }
 
 /// 分析引擎。
@@ -30,16 +49,15 @@ struct StreamDecoder {
 pub struct AnalysisEngine {
     config: Config,
     registry: ProtocolRegistry,
+    observer: Option<Observer>,
     session: Session,
     flow_engine: FlowEngine,
-    /// 当前生效的协议（`--protocol` 或端口自动绑定）。
-    analyzer: Option<Arc<dyn ProtocolAnalyzer>>,
     /// 每 (flow, 方向) 一个 Framer（协议切换时重建）。
     framers: BTreeMap<(u64, usize), StreamDecoder>,
-    issues: Vec<StreamIssue>,
+    issues: IssueLog,
+    framing: BufferUsage,
+    buffer_limit: usize,
     matched: usize,
-    /// 消息 ID 分配器（Session.messages 与之一一对应）。
-    next_message_id: u64,
     /// UDP per_datagram framer（无流语义，单一实例）。
     udp_framer: Option<Box<dyn MessageFramer>>,
     /// 设备统计终值。回收采集线程时写入，不可用时保留 None。
@@ -55,35 +73,67 @@ impl AnalysisEngine {
     pub fn new(config: Config, registry: ProtocolRegistry) -> Self {
         Self {
             flow_engine: config.flow_engine(),
+            buffer_limit: config.max_buffered_bytes,
+            issues: IssueLog::new(config.max_stream_issues),
             config,
             registry,
+            observer: None,
             session: Session::new(),
-            analyzer: None,
             framers: BTreeMap::new(),
-            issues: Vec::new(),
+            framing: Default::default(),
             matched: 0,
-            next_message_id: 1,
             final_capture_stats: None,
             udp_framer: None,
         }
     }
 
-    /// 设置生效协议（`--protocol`）：加载 PSL → 校验 → 编译。
-    /// 协议切换会清空 Framer 缓存（新消息用新边界规则）。
-    pub fn set_protocol(&mut self, analyzer: Arc<dyn ProtocolAnalyzer>) {
-        self.framers.clear();
-        self.udp_framer = None;
-        self.matched = 0;
-        self.analyzer = Some(analyzer);
+    fn ensure_empty_session(&self) -> Result<(), CoreError> {
+        if self.session.packet_count() != 0 || self.session.message_count() != 0 {
+            return Err(CoreError::Config(
+                "已有分析结果，请用 reanalyze_protocol 在新会话重跑，或先 reset_session".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 在空会话绑定编译实例。已接收数据时禁止混用新旧协议。
+    pub fn set_protocol(&mut self, analyzer: Arc<dyn ProtocolAnalyzer>) -> Result<(), CoreError> {
+        self.ensure_empty_session()?;
+        analyzer.build_framer()?;
+        self.session.analyzer = Some(analyzer);
+        Ok(())
+    }
+
+    /// 用新的 PSL 和独立注册表重放当前会话保留的报文。按离线时间策略执行，
+    /// 保留不连续的采集源序号，原会话的摘要、详情和分析器均不受影响。
+    pub fn reanalyze_protocol(&self, source: &str, origin: &str) -> Result<Self, CoreError> {
+        if self.session.packets().len() != self.session.packet_count() {
+            return Err(CoreError::Config(
+                "会话已释放历史报文，请重新打开原始文件".into(),
+            ));
+        }
+        let mut next = Self::new(self.config.clone(), ProtocolRegistry::new());
+        next.load_protocol(source, origin)?;
+        for packet in self.session.packets() {
+            let mut original = packet.as_ref().clone();
+            original.id = self
+                .session
+                .source_packet_id(packet.id)
+                .ok_or(CoreError::MissingPacket(packet.id))?;
+            next.ingest_packet(&original)?;
+        }
+        next.finish()?;
+        Ok(next)
     }
 
     /// 是否已设置生效协议。
     pub fn has_protocol(&self) -> bool {
-        self.analyzer.is_some()
+        self.session.analyzer.is_some()
     }
 
     /// 加载并注册 PSL Schema（validate 通过才注册）。
     pub fn load_protocol(&mut self, source: &str, origin: &str) -> Result<String, CoreError> {
+        self.ensure_empty_session()?;
         let schema = packet_dsl::parse_validated(source)?;
         let name = schema.name.to_string();
         let analyzer = Arc::new(packet_parser::SchemaAnalyzer::new(Arc::new(schema)));
@@ -91,8 +141,19 @@ impl AnalysisEngine {
         self.registry
             .register(analyzer.clone(), origin)
             .map_err(|e| CoreError::Config(e.to_string()))?;
-        self.set_protocol(analyzer);
+        self.session.analyzer = Some(analyzer);
         Ok(name)
+    }
+
+    /// 只读观察入库、消息和流关闭事件。回调同步运行，应避免阻塞等待 UI。
+    pub fn observe(&mut self, observer: impl FnMut(&Session, SessionEvent) + Send + 'static) {
+        self.observer = Some(Box::new(observer));
+    }
+
+    fn notify(&mut self, event: SessionEvent) {
+        if let Some(observer) = self.observer.as_mut() {
+            observer(&self.session, event);
+        }
     }
 
     /// 当前配置。
@@ -143,53 +204,61 @@ impl AnalysisEngine {
         msg: packet_framing::FramedMessage,
     ) {
         let summary = analyzer.dispatch_summary(&msg);
-        let id = MessageId(self.next_message_id);
-        self.next_message_id += 1;
+        let id = MessageId(self.session.message_count() as u64 + 1);
         let (type_name, message_type) = (summary.type_name.clone(), summary.message_type);
         let status = summary.status;
-        self.session
-            .push_message(Arc::new(packet_model::DecodedMessage {
-                id,
-                flow_id: stream.map(|s| s.0),
-                direction: stream.map(|s| s.1),
-                timestamp: self
-                    .session
-                    .packet(msg.packets.last)
-                    .map(|p| p.timestamp)
-                    .unwrap_or(packet_model::Timestamp::UNIX_EPOCH),
-                protocol: SmolStr::from(analyzer.name()),
-                protocol_version: Some(SmolStr::from(analyzer.version().to_string().as_str())),
-                message_type,
-                type_name,
-                status,
-                frame_len: msg.bytes.len() as u32,
-                stream_offset: msg.stream_offset,
-                source_packets: msg.packets,
-                bytes: msg.bytes,
-                summary: summary.info,
-                detail: packet_model::MessageDetail::NotParsed,
-            }));
+        let mut decoded = packet_model::DecodedMessage {
+            id,
+            flow_id: stream.map(|s| s.0),
+            direction: stream.map(|s| s.1),
+            timestamp: msg.timestamp.unwrap_or(packet_model::Timestamp::UNIX_EPOCH),
+            protocol: SmolStr::from(analyzer.name()),
+            protocol_version: Some(SmolStr::from(analyzer.version().to_string().as_str())),
+            message_type,
+            type_name,
+            status,
+            frame_len: msg.bytes.len() as u32,
+            stream_offset: msg.stream_offset,
+            source_packets: msg.packets,
+            source_spans: msg.source_spans,
+            bytes: msg.bytes,
+            summary: summary.info,
+            detail: packet_model::MessageDetail::NotParsed,
+        };
+        if self.session.retention != Retention::Full {
+            Self::parse_detail(analyzer, &mut decoded);
+        }
+        self.session.push_message(Arc::new(decoded));
+        self.notify(SessionEvent::MessageDecoded { id });
     }
 
     /// 按需解析消息详情（`decode` / GUI 选中时调用），结果缓存回 Session。
     pub fn parse_message_detail(&mut self, id: packet_model::MessageId) -> Result<(), CoreError> {
-        let Some(analyzer) = self.analyzer.clone() else {
+        let Some(analyzer) = self.session.analyzer.clone() else {
             return Err(CoreError::NotImplemented {
                 phase: "设置 --protocol 后才有消息解析",
             });
         };
         let msg = self
             .session
-            .message(id)
-            .cloned()
-            .ok_or_else(|| CoreError::Config(format!("消息 {id} 不存在")))?;
+            .lookup_message(id)
+            .map_err(|e| CoreError::Config(format!("消息 {id} 查询失败，{e}")))?;
         if !matches!(msg.detail, packet_model::MessageDetail::NotParsed) {
             return Ok(());
         }
+        let mut decoded = msg.as_ref().clone();
+        Self::parse_detail(analyzer.as_ref(), &mut decoded);
+        self.session.replace_message(Arc::new(decoded));
+        Ok(())
+    }
+
+    fn parse_detail(analyzer: &dyn ProtocolAnalyzer, msg: &mut packet_model::DecodedMessage) {
         let framed = packet_framing::FramedMessage {
             bytes: msg.bytes.clone(),
             stream_offset: msg.stream_offset,
+            timestamp: Some(msg.timestamp),
             packets: msg.source_packets,
+            source_spans: msg.source_spans.clone(),
         };
         let detail = match analyzer.parse_detail(&framed) {
             Ok(tree) => packet_model::MessageDetail::Parsed(tree),
@@ -205,22 +274,26 @@ impl AnalysisEngine {
             packet_model::MessageDetail::Failed(_) => packet_model::ParseStatus::Failed,
             packet_model::MessageDetail::NotParsed => packet_model::ParseStatus::Pending,
         };
-        let mut new_msg = (*msg).clone();
-        new_msg.detail = detail;
-        new_msg.status = status;
-        self.session.replace_message(Arc::new(new_msg));
-        Ok(())
+        msg.detail = detail;
+        msg.status = status;
     }
 
     /// 重置会话（重新分析 / 关闭文件）。
     pub fn reset_session(&mut self) {
+        let retention = self.session.retention;
+        let analyzer = self.session.analyzer.take();
         self.session = Session::new();
+        self.session.analyzer = analyzer;
+        if let Retention::Window(_) = retention {
+            self.session.retention = retention;
+        }
         self.flow_engine = self.config.flow_engine();
         self.framers.clear();
         self.udp_framer = None;
-        self.issues.clear();
+        self.issues = IssueLog::new(self.config.max_stream_issues);
+        self.buffer_limit = self.config.max_buffered_bytes;
+        self.framing = Default::default();
         self.matched = 0;
-        self.next_message_id = 1;
         self.final_capture_stats = None;
     }
 
@@ -228,9 +301,40 @@ impl AnalysisEngine {
         RunSummary::new(
             &self.session,
             &self.issues,
-            self.analyzer.as_ref().map(|a| a.transport()),
+            self.session.analyzer.as_ref().map(|a| a.transport()),
             self.matched,
         )
+    }
+
+    /// 仅在空会话设置。窗口分别保留最新的报文、消息和关闭流，不缓存完整流字节。
+    pub fn set_history_limit(&mut self, limit: usize) -> Result<(), CoreError> {
+        self.ensure_empty_session()?;
+        self.session.retention = Retention::Window(limit);
+        Ok(())
+    }
+
+    /// 按输入包分批输出，EOF 按流 ID 逐流写出清算时新产生的消息。
+    /// 回调成功后释放该批记录。写入失败立即停止，不读取后续输入。
+    pub fn run_offline_streaming<E: From<CoreError>>(
+        &mut self,
+        mut source: Box<dyn CaptureSource>,
+        mut write: impl FnMut(&Self) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.ensure_empty_session()?;
+        self.session.retention = Retention::Streaming;
+        while let Some(pkt) = source.next_packet().map_err(CoreError::from)? {
+            self.ingest_packet(&pkt)?;
+            write(self)?;
+            self.session.release_batch();
+        }
+        while let Some(events) = self.flow_engine.finish_next() {
+            self.apply_events(events)?;
+            if !self.session.messages().is_empty() {
+                write(self)?;
+                self.session.release_batch();
+            }
+        }
+        Ok(())
     }
 
     /// 离线分析：把报文源消费到 EOF。
@@ -246,8 +350,10 @@ impl AnalysisEngine {
     }
 
     pub fn finish(&mut self) -> Result<(), CoreError> {
-        let events = self.flow_engine.on_capture_end();
-        self.handle_flow_events(events)
+        while let Some(events) = self.flow_engine.finish_next() {
+            self.apply_events(events)?;
+        }
+        Ok(())
     }
 
     /// 单包入库 + pipeline（decode → flow/framer）；live/offline 共用路径。
@@ -269,15 +375,18 @@ impl AnalysisEngine {
         if let Some(now) = live_at {
             self.advance_live_time(now)?;
         }
-        let id = self.session.push_packet(Arc::new(pkt.clone()));
-        let layers = self
-            .session
-            .decoded(id)
-            .cloned()
-            .ok_or(CoreError::MissingPacket(id))?;
+        let id = packet_model::PacketId(self.session.packet_count() as u64 + 1);
+        let mut current = pkt.clone();
+        current.id = id;
+        let current = Arc::new(current);
+        let layers = Arc::new(packet_decode::decode(current.link_type, &current));
+        self.session
+            .record_packet(current.clone(), pkt.id, layers.clone());
+        self.notify(SessionEvent::PacketArrived { id });
         match (&layers.transport, &layers.ip) {
             (Some(TransportLayer::Tcp(tcp)), Some(ip)) => {
                 if self
+                    .session
                     .analyzer
                     .as_ref()
                     .is_some_and(|a| a.transport() == packet_dsl::Transport::Tcp)
@@ -287,20 +396,16 @@ impl AnalysisEngine {
                 let src = IpEndpoint::new(ip.src, tcp.src_port);
                 let dst = IpEndpoint::new(ip.dst, tcp.dst_port);
                 {
-                    let pkt_ref = self
-                        .session
-                        .packet(id)
-                        .ok_or(CoreError::MissingPacket(id))?;
                     let events = self
                         .flow_engine
-                        .on_tcp_packet_at(pkt_ref, tcp, src, dst, live_at);
+                        .on_tcp_packet_at(&current, tcp, src, dst, live_at);
                     self.handle_flow_events(events)?;
                 }
             }
             (Some(TransportLayer::Udp(udp)), Some(_ip)) => {
                 // UDP：per_datagram 协议一报文一消息（无流语义；
                 // framer 无状态，单一实例复用）
-                if let Some(analyzer) = self.analyzer.clone()
+                if let Some(analyzer) = self.session.analyzer.clone()
                     && analyzer.transport() == packet_dsl::Transport::Udp
                 {
                     self.matched += 1;
@@ -309,14 +414,20 @@ impl AnalysisEngine {
                     }
                     let mut messages = Vec::new();
                     if let Some(f) = self.udp_framer.as_mut() {
-                        f.on_data(
+                        let offset = pkt.origin_of(&udp.payload);
+                        if !udp.payload.is_empty() && offset.is_none() {
+                            return Err(CoreError::MissingSourceOffset(id));
+                        }
+                        f.on_data_at(
                             &udp.payload,
                             0,
                             packet_model::PacketSpan::single(id),
+                            offset,
                             &mut messages,
                         );
                     }
-                    for m in messages {
+                    for mut m in messages {
+                        m.timestamp = Some(pkt.timestamp);
                         self.push_decoded_message(analyzer.as_ref(), None, m);
                     }
                 }
@@ -327,14 +438,54 @@ impl AnalysisEngine {
     }
 
     fn tcp_analyzer(&self) -> Option<Arc<dyn ProtocolAnalyzer>> {
-        self.analyzer
+        self.session
+            .analyzer
             .as_ref()
             .filter(|a| a.transport() == packet_dsl::Transport::Tcp)
             .cloned()
     }
 
-    /// FlowEngine 事件 → Session 数据。
+    pub fn resource_usage(&self) -> ResourceUsage {
+        ResourceUsage {
+            active_flows: self.flow_engine.table().len(),
+            pending: self.flow_engine.pending_usage(),
+            framing: self.framing,
+            index_bytes: self.flow_engine.index_bytes()
+                + self.framers.len() * std::mem::size_of::<(u64, usize)>(),
+        }
+    }
+
     fn handle_flow_events(&mut self, events: Vec<FlowEvent>) -> Result<(), CoreError> {
+        self.apply_events(events)?;
+        loop {
+            let used = self.resource_usage().buffered_bytes();
+            if used <= self.buffer_limit {
+                break;
+            }
+            let (id, events) = self
+                .flow_engine
+                .evict_buffered(|id| {
+                    (0..2).any(|i| {
+                        self.framers
+                            .get(&(id.0, i))
+                            .is_some_and(|s| s.framer.buffer_usage().total() != 0)
+                    })
+                })
+                .ok_or_else(|| CoreError::Config("缓冲统计与活跃流不一致".into()))?;
+            let mut issue = StreamIssue::eviction(id);
+            issue.code = "buffer_budget";
+            issue.reason = format!(
+                "全局缓冲超限 used={used} limit={}，提前清算连接",
+                self.buffer_limit
+            );
+            self.issues.push(issue);
+            self.apply_events(events)?;
+        }
+        Ok(())
+    }
+
+    /// FlowEngine 事件 → Session 数据。
+    fn apply_events(&mut self, events: Vec<FlowEvent>) -> Result<(), CoreError> {
         for event in events {
             match event {
                 FlowEvent::StreamData {
@@ -344,18 +495,26 @@ impl AnalysisEngine {
                     bytes,
                     first_pkt,
                     last_pkt,
+                    origin,
                     ..
                 } => {
-                    let chunk = StreamChunk {
-                        stream_offset,
-                        bytes: bytes.clone(),
-                        packets: packet_model::PacketSpan {
-                            first: first_pkt,
-                            last: last_pkt,
-                        },
+                    let origin = origin.ok_or(CoreError::MissingSourceOffset(first_pkt))?;
+                    let packets = packet_model::PacketSpan {
+                        first: first_pkt,
+                        last: last_pkt,
                     };
-                    let packets = chunk.packets;
-                    self.session.push_stream_chunk(flow_id, direction, chunk);
+                    if self.session.retention == Retention::Full {
+                        self.session.push_stream_chunk(
+                            flow_id,
+                            direction,
+                            StreamChunk {
+                                packet_offset: origin.offset,
+                                stream_offset,
+                                bytes: bytes.clone(),
+                                packets,
+                            },
+                        );
+                    }
                     let Some(analyzer) = self.tcp_analyzer() else {
                         continue;
                     };
@@ -378,12 +537,20 @@ impl AnalysisEngine {
                         continue;
                     }
                     let mut messages = Vec::new();
-                    state.framer.on_data(
+                    let skip = u32::try_from(start - stream_offset)
+                        .map_err(|_| CoreError::MissingSourceOffset(first_pkt))?;
+                    let offset = origin
+                        .advance(skip)
+                        .ok_or(CoreError::MissingSourceOffset(first_pkt))?;
+                    let before = state.framer.buffer_usage();
+                    state.framer.on_data_at(
                         &bytes.slice((start - stream_offset) as usize..),
                         start,
                         packets,
+                        Some(offset),
                         &mut messages,
                     );
+                    self.framing.replace(before, state.framer.buffer_usage());
                     let discarded = state.framer.take_discarded();
                     if discarded > 0 {
                         self.issues.push(StreamIssue::new(
@@ -420,6 +587,7 @@ impl AnalysisEngine {
                                 self.issues
                                     .push(StreamIssue::tail(flow_id, direction, tail));
                             }
+                            let before = state.framer.buffer_usage();
                             state.resume = match state.framer.on_gap(GapSpan { from, to }, true) {
                                 ResyncAction::SkipTo { at } => {
                                     gap.resume_at = Some(at);
@@ -429,6 +597,7 @@ impl AnalysisEngine {
                                 ResyncAction::ResyncScan { .. } => Some(to),
                                 ResyncAction::Wait | ResyncAction::Stop => None,
                             };
+                            self.framing.replace(before, state.framer.buffer_usage());
                         }
                     }
                     self.issues.push(gap);
@@ -477,14 +646,21 @@ impl AnalysisEngine {
                     for direction in [Direction::ClientToServer, Direction::ServerToClient] {
                         if let Some(mut state) =
                             self.framers.remove(&(flow.id.0, direction.as_index()))
-                            && let Some(tail) = state.framer.finish()
                         {
-                            self.issues
-                                .push(StreamIssue::tail(flow.id, direction, tail));
+                            self.framing
+                                .replace(state.framer.buffer_usage(), Default::default());
+                            if let Some(tail) = state.framer.finish() {
+                                self.issues
+                                    .push(StreamIssue::tail(flow.id, direction, tail));
+                            }
                         }
                     }
-                    self.session.adopt_flow(flow.clone());
+                    let id = flow.id;
+                    let state = flow.state;
                     self.session.finish_flow(flow);
+                    if let packet_model::TcpFlowState::Closed(reason) = state {
+                        self.notify(SessionEvent::FlowClosed { id, reason });
+                    }
                 }
                 FlowEvent::SegmentFlag { .. } | FlowEvent::Anomaly { .. } => {
                     // 其他段级标记保留在流快照和计数中。

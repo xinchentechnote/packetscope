@@ -227,7 +227,8 @@ pub struct DecodedMessage {
     pub type_name: Option<SmolStr>,    // 如 "OrderRequest"
     pub frame_len: u32,
     pub stream_offset: u64,            // 在该方向重组流中的字节偏移 → GUI Stream View 定位
-    pub source_packets: PacketSpan,    // (first, last) 贡献报文 ID → 反跳 Packet List
+    pub source_packets: PacketSpan,    // 仅供粗定位
+    pub source_spans: Arc<[SourceSpan]>, // 实际贡献字节，按流偏移排列
     pub bytes: Bytes,                  // 报文完整字节
     pub summary: MessageSummary,       // 列表级摘要（分派阶段产出，便宜）
     pub detail: MessageDetail,         // 字段树（惰性解析 + 缓存，见 §7.4）
@@ -260,7 +261,7 @@ pub enum FieldValue {
 **模型层的关键取舍：**
 
 - **`detail` 惰性解析**：列表页只需要 `message_type/parse_status`（Framing+分派阶段产出，成本约为全解析的 1/10）。完整字段树按选中/导出/过滤需求解析并 LRU 缓存。这是「大文件不卡」的第一道防线。
-- **`stream_offset` 与 `source_packets`** 是 GUI 三个视图（Packet List / Stream View / Hex）互相跳转的坐标系统。
+- **精确定位**使用 `DecodedMessage::field_sources` 从消息内偏移映射到原始包内区间，反向用 `Session::locate_packet_byte` 和 `DecodedMessage::fields_at`。位字段可以共用一个字节。消息尚未解析详情时先调用 `parse_message_detail`。
 - `DecodedField.path` 用 `SmolStr` 剪枝内存（百万级字段时 `String` 是显著开销；进一步 intern 化列入性能 backlog）。
 
 ---
@@ -317,14 +318,14 @@ pub enum ReassemblyEvent {
 // ── packet-framing ─────────────────────────────────────────────
 pub trait MessageFramer: Send {
     /// push 流数据；`at` 为 stream_offset；完整报文追加到 out。
-    fn on_data(&mut self, data: &Bytes, at: u64, span: PacketSpan, out: &mut Vec<FramedMessage>);
+    fn on_data_at(&mut self, data: &Bytes, at: u64, span: PacketSpan, origin: Option<PacketOrigin>, out: &mut Vec<FramedMessage>);
     /// 重组层报告洞/放弃时的同步策略。
     fn on_gap(&mut self, gap: GapSpan, abandoned: bool) -> ResyncAction; // SkipTo / Wait / ResyncScan / Stop
     fn incomplete(&self) -> Option<IncompleteFrame>;
     fn finish(&mut self) -> Option<IncompleteFrame>;
     fn take_discarded(&mut self) -> usize;
 }
-pub struct FramedMessage { pub bytes: Bytes, pub stream_offset: u64, pub packets: PacketSpan }
+pub struct FramedMessage { pub bytes: Bytes, pub stream_offset: u64, pub packets: PacketSpan, pub timestamp: Option<Timestamp>, pub source_spans: Arc<[SourceSpan]> }
 
 // ── packet-dsl → SchemaIR（编译产物）─────────────────────────────
 pub struct ProtocolSchema {
@@ -365,13 +366,27 @@ pub struct FilterRow<'a> { pub layers: &'a DecodedLayers, pub message: Option<&'
 // ── packet-core（编排）─────────────────────────────────────────
 pub struct AnalysisEngine { /* 组装上述组件 */ }
 impl AnalysisEngine {
-    pub fn run_offline(&mut self, src: Box<dyn CaptureSource>) -> Result<Session, ...>; // 流式，逐包处理
-    pub fn start_live(&mut self, src: Box<dyn CaptureSource>, sink: mpsc::Sender<SessionEvent>) -> ...;
-    pub fn snapshot(&self) -> SessionSnapshot;   // GUI 拉取（Arc 句柄，浅拷贝）
+    pub fn run_offline(&mut self, src: Box<dyn CaptureSource>) -> Result<(), CoreError>;
+    pub fn run_offline_streaming<E: From<CoreError>>(&mut self, src: Box<dyn CaptureSource>, write: impl FnMut(&Self) -> Result<(), E>) -> Result<(), E>;
+    pub fn set_history_limit(&mut self, limit: usize) -> Result<(), CoreError>;
+    pub fn session(&self) -> &Session;
+    pub fn observe(&mut self, observer: impl FnMut(&Session, SessionEvent) + Send + 'static);
 }
 ```
 
----
+### 5.1 会话的数据保留策略
+
+`AnalysisEngine` 在解码前分配单调递增的会话包号，直接把当前报文和解码结果交给处理链。Session 维护累计计数和保留记录，分析不需要回查已经淘汰的报文。采集源序号通过 `source_packet_id` 查询，发生队列丢包时可以与会话包号不同。
+
+| 使用方式 | 保留内容 | 详情与输出 |
+| --- | --- | --- |
+| 完整会话 | 原始报文、解码结果、流片段、关闭流和消息 | 按需解析详情并写回，可重新分析 |
+| JSON 流式 | 当前输入包或 EOF 正在清算的流产生的结果 | 写出前解析，回调成功即释放本批，写入出错停止读取 |
+| 实时窗口 | 报文、消息、关闭流分别按最近 N 条保留，不保存全量流片段 | 淘汰前已完成解析和计数，窗口可为 0 |
+
+`packet_count`、`message_count` 和 `flow_count` 是累计值，集合访问器仅遍历当前保留的记录。使用 `lookup_packet`、`lookup_message` 区分 `Evicted` 和 `NotFound`。反向查询只搜索保留的消息，定位到已过期的报文时需要重新加载 pcap。历史淘汰独立计数，不改变解析状态。
+
+`observe` 同步发送 `PacketArrived`、`MessageDecoded` 和 `FlowClosed`，回调只读查询当前会话，耗时工作应由调用方排队。完整会话的消息事件表示摘要已产生，详细字段仍可延迟解析。流式模式不建立关闭流索引，零窗口不保留事件对应的对象。
 
 ## 6. TCP Reassembly 设计（packet-reassembly）
 
@@ -395,11 +410,13 @@ push_segment(seq, payload):
 
 **内存与上限**。单方向缓存超过上限（默认 4 MiB）时，丢弃流偏移最小的乱序段并发出 `BufferOverflow`。流表满时先清理已超时的连接，再驱逐最久未活动的连接。后者生成 `Evicted` 快照及 `flow_evicted` 诊断。
 
+`resource_usage()` 分列活跃流、乱序缓存、分帧缓存和索引记录的估算字节。每次处理 TCP 输入或推进实时计时器后检查 `max_buffered_bytes`，计入待交付载荷、来源片段、缺口和流异常元数据。超限时按最近活动时间清算仍占用缓冲的流，直到回到预算内。终态为 `BufferLimit`，报告 `buffer_budget` 以及缺口或残帧的字节区间。索引另受 `max_flows` 控制。历史窗口、共享内存底层分配、容器预留、当前批次和捕获队列不在该预算内。运行诊断最多保留前 `max_stream_issues` 条，省略数独立计入 `omitted_stream_issues`，仍影响退出码。
+
 **流生命周期**。规范化四元组通过 `FxHashMap` 查找。同发起端同 ISN 的 SYN 重传保留原流，其他裸 SYN 命中已有流时关闭旧流并标记 `Reuse`。SYN+ACK 为发送方建立独立序列空间。FIN 在数据齐备时关闭对应方向，流快照在 RST、复用、空闲超时或捕获结束清算时生成。每流仅维护最新活动时间索引，默认空闲阈值为 300 秒。
 
 ### 6.2 数据与报文关联
 
-`ReassemblyEvent::Data` 携带：起始 seq、64 位 `stream_offset`（包含已跳过的缺口）、`Bytes`（重组区连续切片）、贡献 `PacketSpan`。Framer 将其框成 `FramedMessage{bytes, stream_offset, packets}`，后续 GUI 可从消息跳回报文、跳到流内偏移。
+`ReassemblyEvent::Data` 携带起始 seq、64 位流偏移、连续切片、包号及 `PacketOrigin`。解码层按 IPv4 和 UDP 声明长度截取载荷，原包偏移由共享切片确定。重传裁剪、乱序填洞和缺口恢复都会同步推进包内偏移。分帧器按实际输出区间裁剪来源并保留包序最大者的时间戳，数据入队顺序决定完成时刻。每条 `SourceSpan` 表示从 `packet_offset` 与 `stream_offset` 开始、长度为 `length` 的同一段字节。
 
 ### 6.3 与完整 TCP 协议栈的差距声明（诚实边界）
 
@@ -503,7 +520,7 @@ pub enum FramingSpec {
 }
 ```
 
-内建流式 Framer 校验最大帧长（上限 16 MiB）。重组器只向分帧层传递已放弃的缺口。定长协议按下一帧起点对齐，长度前缀和计算头协议仅在已知帧尾覆盖缺口时继续，分隔符协议丢弃后缀直至遇到完整分隔符。无法确认边界时停止该方向的分帧，Session 仍保存原始流片段。流关闭时引擎移除双向 Framer，调用 `finish()` 一次性提取残帧信息。
+内建流式 Framer 校验最大帧长（上限 16 MiB）。重组器只向分帧层传递已放弃的缺口。定长协议按下一帧起点对齐，长度前缀和计算头协议仅在已知帧尾覆盖缺口时继续，分隔符协议丢弃后缀直至遇到完整分隔符。无法确认边界时停止该方向的分帧，完整会话仍保存原始流片段。流关闭时引擎移除双向 Framer，调用 `finish()` 一次性提取残帧信息。
 
 ### 7.3 解析引擎两阶段（独立设计、独立测试）
 
@@ -521,7 +538,7 @@ flowchart LR
 - **Schema → FieldProgram**：校验通过的 IR 预编译为扁平指令序列（`ReadScalar/Skip/FixStr/VarStr/Repeat{end_ip}/DispatchJump/Checksum{algo,range}/AssertLen`），解释器按 pc 顺序执行，避免每条消息遍历 IR 树的指针追逐。这是 Schema 驱动下**不用代码生成也能达到的性能形态**（目标见 §9.3）。
 - **错误模型**：`ParseFailure { stage, offset: u32, span: Option<Range>, chain: Vec<ParseErrorCause>, recovered: bool }`。字段级错误不中断整条消息：`FieldStatus::Invalid/Truncated` 继续解析后续兄弟字段（尽力而为，GUI 才能展示「哪里开始坏了」）。
 - **校验**：checksum 覆盖范围按字节区间声明；constraint 违规是 `FieldStatus`，不是解析失败。内建算法 crc16/crc32/xor/add，自定义算法经注册表（为 SSE_BIN/SZSE_BIN 等预留，参照 fin-proto-rs 的 check_sum 实现语义）。
-- **Schema 管理**：加载路径 = `$XDG_CONFIG_HOME/packetscope/protocols/` + `./protocols/`；`packetscope validate` 静态校验（名称唯一性、lengthOf/dispatch 目标存在、类型收敛、framing 可满足性）；schema 含 semver，引擎校验 `protocol_version` 字段与 schema 版本的兼容策略（equal/≥）。**热切换**：GUI 换 Schema → 引擎用新 analyzer 工厂重跑 Session（离线文件可全量重跑；live 只对新报文生效并提示）。
+- **Schema 管理**。发现规则见 §11。会话绑定生成摘要的编译实例，消息记录声明版本。更换注册表不影响该会话的惰性解析。非空会话禁止就地切换，`reanalyze_protocol` 用独立注册表和新会话按离线时间策略重跑，保留原采集序号。历史报文已释放时需从原文件重新分析。
 
 ---
 
@@ -610,8 +627,8 @@ flowchart LR
 | 命令 | 关键参数 | 说明 |
 | --- | --- | --- |
 | `packetscope interfaces` | — | 网卡列表（名称/描述/地址），JSON 可输出 |
-| `packetscope capture` | `-i/--interface, -f/--filter(BPF), -o/--output, -p/--protocol, --max-packets, --duration, --buffer-size, --snaplen` | 实时采集和落盘。数量、时长和 Ctrl-C 取最早触发者。丢包或解析异常返回 2，执行失败返回 1 |
-| `packetscope analyze` | `-i/--input, -p/--protocol, --format(text/json), -o/--output, --summary` | 离线分析。省略协议时按报文输出，选择协议时按消息输出。CSV、显示过滤和指定流分析尚未开放 |
+| `packetscope capture` | `-i/--interface, -f/--filter(BPF), -o/--output, -p/--protocol, --max-packets, --duration, --buffer-size, --snaplen, --history-limit` | 实时采集和落盘。数量、时长和 Ctrl-C 取最早触发者。丢包或解析异常返回 2，执行失败返回 1 |
+| `packetscope analyze` | `-i/--input, -p/--protocol, --format(text/json), -o/--output, --summary, --retain-all` | 离线分析。省略协议时按报文输出，选择协议时按消息输出。CSV、显示过滤和指定流分析尚未开放 |
 | `packetscope stream` | `--input, --flow-id, --direction, --format(raw/ascii/annotated/json)` | Follow TCP Stream：raw 双向字节+方向标注+缺失/重传注记 |
 | `packetscope decode` | `--input, --packet-id, --protocol, --format(text/json)` | 单包分层解码，协议消息使用 `analyze -p` |
 | `packetscope validate` | `--schema` | PSL 静态校验，错误带行列/offset |
@@ -644,7 +661,7 @@ flowchart LR
 └──────────────────────────────────────────────────────────────────┘
 ```
 
-三个视图联动闭环：**点包** → 树+Hex 刷新；**点字段** → Hex 高亮 `[offset, offset+len)`；**点 Hex 字节** → 反查包含该字节的最深字段并选中；**点 Flow/Stream 视图消息** → 按 `stream_offset/source_packets` 跳回 Packet List 定位。Stream View：双向分色、消息边界分隔线、缺失段 `⛔gap` 标记、重传行标、时间线（消息完成时刻）。
+三个视图联动闭环：**点包** → 树+Hex 刷新；**点字段** → Hex 高亮 `[offset, offset+len)`；**点 Hex 字节** → 反查包含该字节的最深字段并选中；**点 Flow/Stream 视图消息** → 按 `source_spans` 跳回 Packet List 定位。Stream View：双向分色、消息边界分隔线、缺失段 `⛔gap` 标记、重传行标、时间线（消息完成时刻）。
 
 ### 12.2 数据同步（GUI 不做协议逻辑）
 

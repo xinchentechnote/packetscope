@@ -27,6 +27,8 @@ pub enum CoreError {
     Live(String),
     #[error("会话缺少报文或解码结果 {0}")]
     MissingPacket(packet_model::PacketId),
+    #[error("无法定位报文 {0} 中的载荷字节")]
+    MissingSourceOffset(packet_model::PacketId),
 
     /// 配置错误。
     #[error("配置错误: {0}")]

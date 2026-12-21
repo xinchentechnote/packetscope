@@ -229,3 +229,45 @@ fn malformed_prefix_and_non_contiguous_push_are_reported() {
     assert!(feed(&mut f, &[(8, b"\x02x")]).is_empty());
     assert_eq!(f.take_discarded(), 2);
 }
+
+#[test]
+fn split_delimiters_and_empty_frames_do_not_claim_separator_bytes() {
+    let mut f = DelimiterFramer::new(Bytes::from_static(b"\r\n"), false, 1024);
+    let mut out = Vec::new();
+    f.on_data_at(
+        &Bytes::from_static(b"one\r"),
+        0,
+        SPAN,
+        Some(packet_model::PacketOrigin {
+            offset: 54,
+            timestamp: packet_model::Timestamp::UNIX_EPOCH,
+        }),
+        &mut out,
+    );
+    f.on_data_at(
+        &Bytes::from_static(b"\n\r\ntwo\r\n"),
+        4,
+        PacketSpan::single(PacketId(5)),
+        Some(packet_model::PacketOrigin {
+            offset: 58,
+            timestamp: packet_model::Timestamp::UNIX_EPOCH,
+        }),
+        &mut out,
+    );
+    assert_eq!(out.len(), 3);
+    assert_eq!(out[0].source_spans.len(), 1);
+    assert_eq!(out[0].source_spans[0].length, 3);
+    assert_eq!(out[0].packets, SPAN);
+    assert!(out[1].bytes.is_empty());
+    assert!(out[1].source_spans.is_empty());
+    assert_eq!(out[1].packets.first, PacketId(5));
+    assert_eq!(
+        out[2].source_spans[0],
+        packet_model::SourceSpan {
+            packet_id: PacketId(5),
+            packet_offset: 61,
+            stream_offset: 7,
+            length: 3,
+        }
+    );
+}

@@ -38,7 +38,7 @@ pub fn decode_udp(data: &Bytes, issues: &mut Vec<DecodeIssue>) -> Option<UdpLaye
         src_port,
         dst_port,
         length,
-        payload: data.slice(8..),
+        payload: data.slice(8..usize::from(length).min(data.len())),
     })
 }
 

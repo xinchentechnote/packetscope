@@ -6,7 +6,7 @@ use smol_str::SmolStr;
 use crate::field::DecodedField;
 use crate::ids::{FlowId, MessageId};
 use crate::net::Direction;
-use crate::packet::PacketSpan;
+use crate::packet::{PacketSpan, SourceSpan};
 use crate::time::Timestamp;
 
 /// 解析状态（列表列「Parse Status」直接消费，必须便宜）。
@@ -154,14 +154,84 @@ pub struct DecodedMessage {
     pub frame_len: u32,
     /// 在该方向重组流中的字节偏移 —— TCP Stream View 定位消息的坐标。
     pub stream_offset: u64,
-    /// 贡献报文区间 —— 反向跳转 Packet List 的坐标。
+    /// 贡献报文的最小、最大会话包号，仅供粗定位。
     pub source_packets: PacketSpan,
+    /// 按流偏移排列，保留同一原始包被裁为多段的情况。
+    pub source_spans: std::sync::Arc<[SourceSpan]>,
     /// 消息完整字节（跨 segment 的消息在 framing 阶段做一次性必要拷贝）。
     pub bytes: Bytes,
     /// 列表级摘要文本（Info 列）。
     pub summary: SmolStr,
     /// 惰性解析的消息详情。
     pub detail: MessageDetail,
+}
+
+impl DecodedMessage {
+    /// 将消息内字节范围映射到原始报文。越界、空范围均不命中。
+    pub fn sources_for_range(
+        &self,
+        offset: u32,
+        length: u32,
+    ) -> impl Iterator<Item = SourceSpan> + '_ {
+        let range = offset
+            .checked_add(length)
+            .filter(|&end| end <= self.frame_len)
+            .and_then(|end| {
+                Some(
+                    self.stream_offset.checked_add(u64::from(offset))?
+                        ..self.stream_offset.checked_add(u64::from(end))?,
+                )
+            })
+            .unwrap_or(0..0);
+        self.source_spans
+            .iter()
+            .filter_map(move |span| span.intersect(range.clone()))
+    }
+
+    /// 根据当前消息中字段的字节区间取得原始片段（嵌套字段也使用消息内坐标）。
+    pub fn field_sources(&self, field: &DecodedField) -> impl Iterator<Item = SourceSpan> + '_ {
+        self.sources_for_range(field.offset, field.length)
+    }
+
+    /// 将原始报文字节反查为消息内偏移。重传丢弃的字节不命中。
+    pub fn message_offset(&self, packet: crate::PacketId, offset: u32) -> Option<u32> {
+        self.source_spans.iter().find_map(|s| {
+            if s.packet_id != packet {
+                return None;
+            }
+            let delta = offset.checked_sub(s.packet_offset)?;
+            if delta >= s.length {
+                return None;
+            }
+            let at = s
+                .stream_offset
+                .checked_sub(self.stream_offset)?
+                .checked_add(u64::from(delta))?;
+            u32::try_from(at).ok().filter(|&i| i < self.frame_len)
+        })
+    }
+
+    /// 返回覆盖该消息字节的全部已解析字段，包括嵌套的父子节点和共用字节的位字段。
+    pub fn fields_at(&self, offset: u32) -> Vec<&DecodedField> {
+        fn visit<'a>(fields: &'a [DecodedField], offset: u32, hits: &mut Vec<&'a DecodedField>) {
+            for field in fields {
+                if offset
+                    .checked_sub(field.offset)
+                    .is_some_and(|n| n < field.length)
+                {
+                    hits.push(field);
+                }
+                visit(&field.children, offset, hits);
+            }
+        }
+        let mut hits = Vec::new();
+        if let MessageDetail::Parsed(tree) = &self.detail
+            && offset < self.frame_len
+        {
+            visit(&tree.fields, offset, &mut hits);
+        }
+        hits
+    }
 }
 
 #[cfg(test)]

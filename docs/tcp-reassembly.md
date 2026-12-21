@@ -12,6 +12,8 @@
 | 交付（Data 事件） | 字节进入重组流，offset 单调递增、互不重叠（proptest 保证） |
 | 洞（Gap） | `[next_offset, 某段流偏移)` 之间的缺失字节（offset 域记录） |
 | first-wins | 重叠区保留先到的字节，冲突以 `OverlapMismatch` 事件暴露 |
+| PacketOrigin | 零拷贝载荷相对捕获报文的偏移和时间戳。裁掉前缀或拆分补洞段时同步修正包内偏移 |
+| SourceSpan | 分帧后实际保留的来源片段，按单方向流坐标排序。重传、被裁掉的重叠区及丢弃的分隔符均不贡献字节 |
 
 ## 2. 算法（ADR-6 strict 交付）
 
@@ -83,4 +85,6 @@ on_idle_timeout()       → 同 RST 清算（离线 EOF / live 超时共用）�
 | `reassembly_gap_timeout_ms` | 5000 | 实时按方向等待补洞，离线在流关闭或 EOF 时清算 |
 | `reassembly_pending_limit_bytes` | 4194304 | 单方向乱序缓冲上限，溢出后终态为 `Overflowed` |
 | `flow_idle_timeout_ms` | 300000 | 离线按 TCP 包时间戳、实时按单调时钟判断空闲 |
+| `max_buffered_bytes` | 268435456 | 全局乱序、分帧及来源元数据预算。超出时提前清算占用缓冲的最久未活动流 |
+| `max_stream_issues` | 10000 | 诊断明细条数，省略量单列并保留异常退出码 |
 | `max_flows` | 100000 | 流表已满时先清理超时流，仍满则驱逐最久未活动的流并报告 `flow_evicted` |

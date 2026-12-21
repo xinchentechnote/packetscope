@@ -28,6 +28,10 @@ pub struct Config {
     pub reassembly_pending_limit_bytes: usize,
     /// TCP 连接空闲关闭时间（毫秒）。
     pub flow_idle_timeout_ms: u64,
+    /// 全部活跃 TCP 连接共享的乱序、分帧与来源元数据预算。
+    pub max_buffered_bytes: usize,
+    /// 最多保留的流诊断条数，超出后仍累计数量并标记运行异常。
+    pub max_stream_issues: usize,
     /// 流表容量上限。
     pub max_flows: usize,
 }
@@ -40,6 +44,8 @@ impl Default for Config {
             reassembly_gap_timeout_ms: 5_000,
             reassembly_pending_limit_bytes: 4 * 1024 * 1024,
             max_flows: 100_000,
+            max_buffered_bytes: 256 * 1024 * 1024,
+            max_stream_issues: 10_000,
             flow_idle_timeout_ms: 300_000,
         }
     }

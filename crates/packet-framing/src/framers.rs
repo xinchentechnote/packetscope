@@ -106,8 +106,15 @@ impl LengthPrefixFramer {
 }
 
 impl MessageFramer for LengthPrefixFramer {
-    fn on_data(&mut self, data: &Bytes, at: u64, span: PacketSpan, out: &mut Vec<FramedMessage>) {
-        if !self.asm.push(at, data, span) {
+    fn on_data_at(
+        &mut self,
+        data: &Bytes,
+        at: u64,
+        span: PacketSpan,
+        origin: Option<packet_model::PacketOrigin>,
+        out: &mut Vec<FramedMessage>,
+    ) {
+        if !self.asm.push_at(at, data, span, origin) {
             return;
         }
         loop {
@@ -126,12 +133,8 @@ impl MessageFramer for LengthPrefixFramer {
                     if buf.len() < total {
                         break; // 帧体未齐
                     }
-                    let (bytes, offset, span) = self.asm.emit(total);
-                    out.push(FramedMessage {
-                        bytes,
-                        stream_offset: offset,
-                        packets: span,
-                    });
+                    let frame = self.asm.emit_frame(total);
+                    out.push(frame);
                 }
             }
         }
@@ -148,6 +151,10 @@ impl MessageFramer for LengthPrefixFramer {
         let tail = self.incomplete();
         self.asm.reset();
         tail
+    }
+
+    fn buffer_usage(&self) -> packet_model::BufferUsage {
+        self.asm.buffer_usage()
     }
 
     fn take_discarded(&mut self) -> usize {
@@ -192,15 +199,18 @@ impl FixedFramer {
 }
 
 impl MessageFramer for FixedFramer {
-    fn on_data(&mut self, data: &Bytes, at: u64, span: PacketSpan, out: &mut Vec<FramedMessage>) {
-        if self.asm.push(at, data, span) {
+    fn on_data_at(
+        &mut self,
+        data: &Bytes,
+        at: u64,
+        span: PacketSpan,
+        origin: Option<packet_model::PacketOrigin>,
+        out: &mut Vec<FramedMessage>,
+    ) {
+        if self.asm.push_at(at, data, span, origin) {
             while self.asm.buffered_len() >= self.len as usize {
-                let (bytes, offset, span) = self.asm.emit(self.len as usize);
-                out.push(FramedMessage {
-                    bytes,
-                    stream_offset: offset,
-                    packets: span,
-                });
+                let frame = self.asm.emit_frame(self.len as usize);
+                out.push(frame);
             }
         }
     }
@@ -213,6 +223,10 @@ impl MessageFramer for FixedFramer {
         let tail = self.incomplete();
         self.asm.reset();
         tail
+    }
+
+    fn buffer_usage(&self) -> packet_model::BufferUsage {
+        self.asm.buffer_usage()
     }
 
     fn take_discarded(&mut self) -> usize {
@@ -266,8 +280,15 @@ impl DelimiterFramer {
 }
 
 impl MessageFramer for DelimiterFramer {
-    fn on_data(&mut self, data: &Bytes, at: u64, span: PacketSpan, out: &mut Vec<FramedMessage>) {
-        if !self.asm.push(at, data, span) {
+    fn on_data_at(
+        &mut self,
+        data: &Bytes,
+        at: u64,
+        span: PacketSpan,
+        origin: Option<packet_model::PacketOrigin>,
+        out: &mut Vec<FramedMessage>,
+    ) {
+        if !self.asm.push_at(at, data, span, origin) {
             return;
         }
         loop {
@@ -285,16 +306,12 @@ impl MessageFramer for DelimiterFramer {
                     } else {
                         pos
                     };
-                    let (bytes, offset, span) = self.asm.emit(frame_end);
+                    let frame = self.asm.emit_frame(frame_end);
                     if !self.keep {
                         self.asm.drop_front(self.pattern.len()); // 吞掉分隔符
                     }
                     self.scanned_from = 0;
-                    out.push(FramedMessage {
-                        bytes,
-                        stream_offset: offset,
-                        packets: span,
-                    });
+                    out.push(frame);
                 }
                 None => {
                     // 记录已扫描位置（避免每字节重复比对）
@@ -323,6 +340,10 @@ impl MessageFramer for DelimiterFramer {
         self.scanned_from = 0;
         self.recovering = false;
         tail
+    }
+
+    fn buffer_usage(&self) -> packet_model::BufferUsage {
+        self.asm.buffer_usage()
     }
 
     fn take_discarded(&mut self) -> usize {
@@ -413,8 +434,15 @@ impl HeaderCalcFramer {
 }
 
 impl MessageFramer for HeaderCalcFramer {
-    fn on_data(&mut self, data: &Bytes, at: u64, span: PacketSpan, out: &mut Vec<FramedMessage>) {
-        if !self.asm.push(at, data, span) {
+    fn on_data_at(
+        &mut self,
+        data: &Bytes,
+        at: u64,
+        span: PacketSpan,
+        origin: Option<packet_model::PacketOrigin>,
+        out: &mut Vec<FramedMessage>,
+    ) {
+        if !self.asm.push_at(at, data, span, origin) {
             return;
         }
         loop {
@@ -441,12 +469,8 @@ impl MessageFramer for HeaderCalcFramer {
             if buf.len() < total {
                 break;
             }
-            let (bytes, offset, span) = self.asm.emit(total);
-            out.push(FramedMessage {
-                bytes,
-                stream_offset: offset,
-                packets: span,
-            });
+            let frame = self.asm.emit_frame(total);
+            out.push(frame);
         }
     }
 
@@ -464,6 +488,10 @@ impl MessageFramer for HeaderCalcFramer {
         let tail = self.incomplete();
         self.asm.reset();
         tail
+    }
+
+    fn buffer_usage(&self) -> packet_model::BufferUsage {
+        self.asm.buffer_usage()
     }
 
     fn take_discarded(&mut self) -> usize {
@@ -492,11 +520,27 @@ impl MessageFramer for HeaderCalcFramer {
 pub struct PerDatagramFramer;
 
 impl MessageFramer for PerDatagramFramer {
-    fn on_data(&mut self, data: &Bytes, at: u64, span: PacketSpan, out: &mut Vec<FramedMessage>) {
+    fn on_data_at(
+        &mut self,
+        data: &Bytes,
+        at: u64,
+        span: PacketSpan,
+        origin: Option<packet_model::PacketOrigin>,
+        out: &mut Vec<FramedMessage>,
+    ) {
         out.push(FramedMessage {
             bytes: data.clone(),
             stream_offset: at,
             packets: span,
+            timestamp: origin.map(|p| p.timestamp),
+            source_spans: crate::framer::source_span(
+                span,
+                origin.map(|p| p.offset),
+                at,
+                data.len(),
+            )
+            .into_iter()
+            .collect(),
         });
     }
 

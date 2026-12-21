@@ -21,6 +21,8 @@ pub enum ReassemblyEvent {
         stream_offset: u64,
         /// 贡献报文区间。
         packets: PacketSpan,
+        /// 裁剪后第一个字节的原报文偏移。仅传入裸载荷时未知。
+        origin: Option<packet_model::PacketOrigin>,
     },
     /// 单段级标志（重传 / 乱序 / 重叠不一致等，均不改变交付数据）。
     SegmentFlag {
