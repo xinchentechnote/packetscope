@@ -12,6 +12,12 @@ use std::path::PathBuf;
     long_about = None
 )]
 pub struct Cli {
+    /// 使用指定的 TOML 配置文件
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+    /// 追加递归搜索的协议目录，可多次指定
+    #[arg(long, global = true)]
+    pub paths: Vec<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -31,7 +37,7 @@ pub enum Command {
     /// 校验协议 Schema（词法/语法/语义）
     Validate(ValidateArgs),
     /// 列出已注册协议（扫描 .psl 文件）
-    Protocols(ProtocolsArgs),
+    Protocols,
     /// 按捕获时序回放（Phase 6 提供）
     Replay(ReplayArgs),
 }
@@ -54,7 +60,7 @@ pub struct CaptureArgs {
     #[arg(short, long)]
     pub protocol: Option<String>,
 
-    /// 最大抓包数量
+    /// BPF 过滤后采集源交付的最大包数，含排队时丢弃的包
     #[arg(long)]
     pub max_packets: Option<u64>,
 
@@ -81,7 +87,7 @@ pub struct AnalyzeArgs {
     #[arg(short, long)]
     pub protocol: Option<String>,
 
-    /// 显示过滤表达式（完整语法 Phase 4 起支持）
+    /// 显示过滤表达式（尚未开放）
     #[arg(long)]
     pub display_filter: Option<String>,
 
@@ -97,7 +103,7 @@ pub struct AnalyzeArgs {
     #[arg(long)]
     pub summary: Option<PathBuf>,
 
-    /// 仅分析指定 TCP 流
+    /// 仅分析指定 TCP 流（尚未开放，请使用 stream）
     #[arg(long)]
     pub stream_id: Option<u64>,
 }
@@ -106,6 +112,7 @@ pub struct AnalyzeArgs {
 pub enum ListFormat {
     Text,
     Json,
+    /// 尚未开放
     Csv,
 }
 
@@ -154,7 +161,7 @@ pub struct DecodeArgs {
     #[arg(long)]
     pub packet_id: u64,
 
-    /// 协议 Schema 名
+    /// 单包协议解析尚未开放，请使用 analyze -p
     #[arg(short, long)]
     pub protocol: Option<String>,
 
@@ -168,13 +175,6 @@ pub struct ValidateArgs {
     /// PSL Schema 文件路径
     #[arg(long)]
     pub schema: PathBuf,
-}
-
-#[derive(Debug, Args)]
-pub struct ProtocolsArgs {
-    /// 额外的 Schema 搜索路径
-    #[arg(long)]
-    pub paths: Vec<PathBuf>,
 }
 
 #[derive(Debug, Args)]

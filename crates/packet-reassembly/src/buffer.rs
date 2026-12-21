@@ -46,6 +46,7 @@ pub struct TcpStreamBuffer {
     fin_seq: Option<u32>,
     /// 未决缺失区间（流偏移域，有序不相交）。
     gaps: Vec<GapRange>,
+    abandoned: Vec<GapRange>,
     overflowed: bool,
     /// 乱序缓存：`stream_offset → segment`。
     pending: std::collections::BTreeMap<u64, PendingSegment>,
@@ -64,6 +65,7 @@ impl TcpStreamBuffer {
             next_offset: 0,
             fin_seq: None,
             gaps: Vec::new(),
+            abandoned: Vec::new(),
             overflowed: false,
             pending: std::collections::BTreeMap::new(),
             pending_bytes: 0,
@@ -104,7 +106,11 @@ impl TcpStreamBuffer {
     }
 
     pub fn gaps(&self) -> &[GapRange] {
-        &self.gaps
+        if self.closed.is_some() {
+            &self.abandoned
+        } else {
+            &self.gaps
+        }
     }
 
     pub fn close_reason(&self) -> Option<CloseReason> {
@@ -265,7 +271,7 @@ impl TcpStreamBuffer {
 
     fn skip_to(&mut self, offset: u64, events: &mut Vec<ReassemblyEvent>) {
         if offset > self.next_offset {
-            self.gaps.push(GapRange {
+            self.abandoned.push(GapRange {
                 start: self.next_offset,
                 len: offset - self.next_offset,
             });
@@ -275,6 +281,22 @@ impl TcpStreamBuffer {
             });
             self.next_offset = offset;
         }
+    }
+
+    /// 只放弃阻塞队首的洞，新出现的洞独立计时，已放弃区间保留在终态中。
+    pub fn on_gap_timeout(&mut self) -> Vec<ReassemblyEvent> {
+        let mut events = Vec::new();
+        if let Some((&offset, _)) = self.pending.first_key_value() {
+            self.gaps.clear();
+            self.skip_to(offset, &mut events);
+            while let Some(seg) = self.pending.remove(&self.next_offset) {
+                self.pending_bytes -= seg.len();
+                self.deliver(seg.bytes, seg.pkt, &mut events);
+            }
+            self.try_finish(&mut events);
+            self.refresh_gap(&mut events);
+        }
+        events
     }
 
     /// 按最终区间清算，缺口事件总在对应的洞后数据之前。
@@ -304,11 +326,11 @@ impl TcpStreamBuffer {
         self.closed = Some(reason);
         self.integrity = if self.overflowed {
             StreamIntegrity::Overflowed
-        } else if self.gaps.is_empty() {
+        } else if self.abandoned.is_empty() {
             StreamIntegrity::Complete
         } else {
             StreamIntegrity::Missing {
-                ranges: self.gaps.clone(),
+                ranges: self.abandoned.clone(),
             }
         };
         events.push(ReassemblyEvent::StreamClosed {

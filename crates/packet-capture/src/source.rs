@@ -15,6 +15,13 @@ pub struct CaptureStats {
     pub dropped_by_interface: u64,
 }
 
+/// 一次有界轮询。空闲和永久结束有不同的停止语义。
+pub enum CapturePoll {
+    Packet(CapturedPacket),
+    Idle,
+    End,
+}
+
 /// 所有报文源的统一抽象。
 ///
 /// 采用同步 pull 模型（ADR-1，见 docs/architecture.md §9.1）：
@@ -27,6 +34,23 @@ pub struct CaptureStats {
 pub trait CaptureSource: Send {
     /// 取下一条报文；`Ok(None)` 表示流结束（EOF）。
     fn next_packet(&mut self) -> Result<Option<CapturedPacket>, CaptureError>;
+
+    /// 实时源短时无数据时返回 Idle，让调度器及时检查停止条件。
+    fn poll_packet(&mut self) -> Result<CapturePoll, CaptureError> {
+        Ok(match self.next_packet()? {
+            Some(pkt) => CapturePoll::Packet(pkt),
+            None => CapturePoll::End,
+        })
+    }
+
+    fn snaplen(&self) -> u32 {
+        262_144
+    }
+
+    /// 退出前刷新设备统计。设备不支持统计时由调用方保留未知值。
+    fn final_stats(&mut self) -> Result<CaptureStats, CaptureError> {
+        self.stats()
+    }
 
     /// 数据链路类型（决定 Phase 2 解码器入口）。
     fn link_type(&self) -> LinkType;

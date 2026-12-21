@@ -9,7 +9,8 @@ pub struct StreamIssue {
     pub stage: &'static str,
     pub flow_id: u64,
     pub direction: &'static str,
-    pub stream_offset: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_offset: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_offset: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -34,7 +35,7 @@ impl StreamIssue {
         Self {
             flow_id: flow.0,
             direction: dir.label(),
-            stream_offset: offset,
+            stream_offset: Some(offset),
             code,
             stage: match code {
                 "gap" | "overflow" | "overlap_mismatch" => "reassembly",
@@ -46,6 +47,22 @@ impl StreamIssue {
             expected: None,
             received: None,
             reason,
+        }
+    }
+
+    pub(crate) fn eviction(flow: FlowId) -> Self {
+        Self {
+            flow_id: flow.0,
+            code: "flow_evicted",
+            stage: "flow",
+            direction: "both",
+            stream_offset: None,
+            end_offset: None,
+            resume_at: None,
+            packet_id: None,
+            expected: None,
+            received: None,
+            reason: "活跃流表已满，驱逐最久未活动的连接".into(),
         }
     }
 

@@ -179,6 +179,10 @@ impl<R: Read + Send> CaptureSource for PcapFileSource<R> {
         self.link_type
     }
 
+    fn snaplen(&self) -> u32 {
+        self.snaplen
+    }
+
     fn stats(&self) -> Result<CaptureStats, CaptureError> {
         Ok(self.stats)
     }

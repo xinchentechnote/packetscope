@@ -5,6 +5,7 @@
 mod args;
 mod commands;
 mod format;
+mod protocols;
 
 use std::process::ExitCode;
 

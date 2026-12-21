@@ -19,9 +19,7 @@ PacketScope 面向**自定义二进制协议**的解析与调试，目标是替�
 
 ## 当前状态
 
-**Phase 1（项目骨架）已完成** —— workspace、14 个 crate、核心数据模型与
-trait 接口、CLI/GUI 骨架、CI。阶段计划见架构文档 §16，权威进度表见
-[docs/roadmap.md](docs/roadmap.md)。
+CLI 已支持离线分析、实时抓包、TCP 流重组和 PSL 协议解析。P5.2 聚焦丢包计数、停止和写盘可靠性。跨平台验证进度见 [Roadmap](docs/roadmap.md)。
 
 > **V1.1 修订：GUI 后置** —— GUI 从各阶段剥离，集中到 P7 基于冻结的分析内核
 > 一次交付；P2-P6 走 CLI 路线完整交付分析能力（理由见 roadmap.md）。
@@ -29,19 +27,20 @@ trait 接口、CLI/GUI 骨架、CI。阶段计划见架构文档 §16，权威�
 | Phase | 内容 | 状态 |
 | --- | --- | --- |
 | P0 | 架构设计 | ✅ |
-| P1 | 项目骨架（本仓库当前状态） | ✅ |
+| P1 | 项目骨架 | ✅ |
 | P2 | PCAP 离线分析（CLI：L2-L4 解码 / analyze / decode） | ✅ |
 | P3 | TCP Flow 与流重组（CLI：stream） | ✅ |
 | P4 | DSL Framing 与字段解析引擎（CLI：validate / protocols / analyze --protocol） | ✅ |
 | P5 | 实时抓包（CLI：capture，Ctrl-C/落盘/实时解析） | ✅ |
 | P5.1 | 可信离线分析（流缺口、消息诊断、PSL 校验、结果文件） | ✅ |
+| P5.2 | 实时可靠性、协议发现及发布包验收 | ✅ macOS、Linux 本地通过，Windows 仅交叉检查 |
+| P5.3 | 字段来源追溯、流式输出和内存上限 | ⬜ |
 | P6 | 协议分析平台（PacketDSL 导入 / 导出 / 回归 / 插件 / replay） | ⬜ |
 | P7 | GUI 完整桌面端（基于冻结内核一次交付） | ⬜ |
 
 ## 快速开始
 
-依赖：Rust Stable（≥1.85）；macOS/Linux 需 libpcap（系统自带或包管理器安装）；
-Windows 实时抓包需 [Npcap](https://npcap.com/)（含 SDK 才能以默认 feature 构建）。
+完整工作区使用 Rust Stable 1.95 或更新版本。默认构建需要 libpcap，Linux 需安装开发包。Windows 实时采集需要 [Npcap](https://npcap.com/) 和 SDK。只做离线分析可执行 `cargo build --locked -p packet-cli --no-default-features`。
 
 ```bash
 # 列出网卡（Phase 1 即可用）
@@ -58,13 +57,16 @@ cargo run -p packet-cli -- analyze -i capture.pcap -p protocols/examples/chat.ps
 # 单包深解析（Phase 2）：层树 + 三栏 Hex
 cargo run -p packet-cli -- decode --input capture.pcap --packet-id 3
 
-# 实时抓包（P5）：Ctrl-C 停止，落盘 + 实时协议解析
-cargo run -p packet-cli -- capture -i lo0 -f "tcp port 9001" -o live.pcap -p chat
+# 实时采集，收到 100 包、经过 30 秒或按 Ctrl-C 即停止
+cargo run -p packet-cli -- capture -i lo0 -f "tcp port 9001" -o live.pcap -p CHAT --max-packets 100 --duration 30
 
 # TCP 流重组（P3）：双向数据 + 缺失/重传注记
 cargo run -p packet-cli -- stream --input live.pcap --flow-id 1 --format annotated
 
-# 其余命令（validate/protocols）
+# 递归列出协议，校验单个文件
+cargo run -p packet-cli -- protocols
+cargo run -p packet-cli -- validate --schema protocols/examples/glse/md.psl
+
 cargo run -p packet-cli -- --help
 ```
 
@@ -80,13 +82,40 @@ cargo run -p packet-cli -- --help
 
 **脚本兼容性**　过去可能返回 0 的业务校验错误和残帧现在返回 2。字段树可用时消息为 `partial`，无法完成解析时为 `failed`。缺口前后的独立消息仍可为 `success`，应同时检查整个进程的退出码。
 
+### 实时采集和配置
+
+`capture` 按 BPF 过滤后采集源交付的包数执行 `--max-packets`。正常停止时应满足 `delivered = processed + qdrop`。文件在入队前写入，成功刷新后可回读 `delivered` 包。队列满时跳过当前包的实时分析，已保存的包仍可离线分析。`kernel_drop`、`interface_drop` 单独报告，无法获取设备统计时显示 `unknown`。
+
+发现丢包或解析异常退出 2，采集、写入、刷新或线程失败退出 1。实时文件直接写入目标，运行中断时可能只保留部分记录。回环或校验和卸载环境可能出现 IPv4 头校验异常，请结合抓包位置排查。
+
+`protocols` 和 `-p` 递归搜索工作目录下的 `protocols` 和可执行文件旁的 `protocols`。可重复添加 `--paths <目录>`。优先匹配协议声明名，再匹配不含扩展名的文件名，忽略 ASCII 大小写。重名时用显式文件路径选定。自定义分帧插件需在执行前可用。
+
+用 `--config <文件>` 加载 TOML，缺省配置如下。相对路径从工作目录解析，`schema_paths` 替换默认搜索列表，可执行文件旁的协议目录始终参与发现。
+
+```toml
+schema_paths = ["./protocols"]
+max_flows = 100000
+flow_idle_timeout_ms = 300000
+reassembly_pending_limit_bytes = 4194304
+reassembly_gap_timeout_ms = 5000
+```
+
 ## 开发
 
 ```bash
 cargo fmt --all                # 格式（CI 强制）
 cargo check --workspace        # 编译检查
-cargo test --workspace         # 单元测试
+cargo test --locked --workspace
+cargo test --locked --workspace --no-default-features
 cargo clippy --workspace --all-targets -- -D warnings   # Lint（CI 强制）
+```
+
+如有本机回环采集权限，可在 macOS 或 Linux 运行以下检查。打包脚本需要 Python 3.9 或更高版本，发布流程使用 3.12。脚本会从空目录调用解压后的二进制进行自检。
+
+```bash
+cargo build --locked --release -p packet-cli
+python3 scripts/check-live.py target/release/packetscope
+python3 scripts/package.py target/release/packetscope packetscope-local --out target/dist
 ```
 
 ### Workspace 结构
@@ -102,7 +131,7 @@ cargo clippy --workspace --all-targets -- -D warnings   # Lint（CI 强制）
 | `packet-dsl` | PSL 语言层：IR / 校验（Phase 4 提供解析器）|
 | `packet-parser` | Schema 运行时引擎 + 协议注册表 |
 | `packet-filter` | 四类过滤（Capture / Display / Stream / Field）|
-| `packet-storage` | JSON/CSV 导出、PCAP 落盘 |
+| `packet-storage` | JSON 导出、经典 PCAP 落盘，CSV 待实现 |
 | `packet-core` | pipeline 编排、Session、配置、日志 |
 | `packet-fixtures` | 测试地基：程序化合成 pcap（dev-only）|
 | `packet-cli` | `packetscope` 命令行（clap）|
@@ -112,8 +141,7 @@ cargo clippy --workspace --all-targets -- -D warnings   # Lint（CI 强制）
 
 - **macOS / Linux**：开箱即用（系统 libpcap）。
 - **Windows**：实时抓包需 Npcap；无 Npcap SDK 的环境（如 CI）以
-  `--no-default-features` 构建 —— `packet-capture` 自动退化为
-  MockSource-only，其余 crate 全部正常工作。
+  `--no-default-features` 构建，保留 pcap、pcapng 和模拟源，关闭网卡枚举与实时采集。
 
 ## 许可证
 

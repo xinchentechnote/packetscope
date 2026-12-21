@@ -13,12 +13,11 @@
 //! 写回 [`TcpFlow`] 快照随 `FlowEvent::Closed` 上交。
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use bytes::Bytes;
 
-use packet_model::{
-    CapturedPacket, CloseReason, Direction, FlowId, FlowKey, IpEndpoint, TcpFlow, Timestamp,
-};
+use packet_model::{CapturedPacket, CloseReason, Direction, FlowId, FlowKey, IpEndpoint, TcpFlow};
 use packet_reassembly::{ReassemblyConfig, ReassemblyEvent, SegmentFlagKind, TcpStreamBuffer};
 
 use crate::table::{FlowError, FlowTable};
@@ -69,14 +68,17 @@ pub enum FlowEvent {
 /// 每流的双方向缓冲。
 struct FlowBuffers {
     buffers: [TcpStreamBuffer; 2],
+    idle_at: Duration,
+    gap_due: [Option<Duration>; 2],
 }
 
 /// 流引擎。
 pub struct FlowEngine {
     table: FlowTable,
     buffers: rustc_hash::FxHashMap<FlowId, FlowBuffers>,
-    /// 空闲清扫索引：`(last_seen 纳秒, flow_id)`。
-    idle_index: BTreeSet<(u64, FlowId)>,
+    /// 每流一项，离线使用报文时间，实时使用单调时间。
+    idle_index: BTreeSet<(Duration, FlowId)>,
+    gap_index: BTreeSet<(Duration, FlowId, usize)>,
     reassembly_cfg: ReassemblyConfig,
     /// flow 空闲关闭阈值。
     idle_timeout: std::time::Duration,
@@ -93,8 +95,17 @@ impl Default for FlowEngine {
 
 impl FlowEngine {
     pub fn new(reassembly_cfg: ReassemblyConfig, idle_timeout: std::time::Duration) -> Self {
+        Self::with_capacity(reassembly_cfg, idle_timeout, 100_000)
+    }
+
+    pub fn with_capacity(
+        reassembly_cfg: ReassemblyConfig,
+        idle_timeout: Duration,
+        max_flows: usize,
+    ) -> Self {
         Self {
-            table: FlowTable::new(100_000),
+            table: FlowTable::new(max_flows),
+            gap_index: BTreeSet::new(),
             buffers: rustc_hash::FxHashMap::default(),
             idle_index: BTreeSet::new(),
             reassembly_cfg,
@@ -115,8 +126,21 @@ impl FlowEngine {
         src: IpEndpoint,
         dst: IpEndpoint,
     ) -> Vec<FlowEvent> {
+        self.on_tcp_packet_at(pkt, tcp, src, dst, None)
+    }
+
+    /// 离线使用报文时间，实时使用采集线程记录的单调时间。
+    pub fn on_tcp_packet_at(
+        &mut self,
+        pkt: &CapturedPacket,
+        tcp: &packet_decode::TcpLayer,
+        src: IpEndpoint,
+        dst: IpEndpoint,
+        live_at: Option<Duration>,
+    ) -> Vec<FlowEvent> {
+        let now = live_at.unwrap_or_else(|| Duration::from_nanos(pkt.timestamp.as_nanos()));
         let mut events = Vec::new();
-        self.expire_idle(pkt.timestamp, &mut events);
+        self.expire_idle(now, &mut events);
 
         let key = FlowKey::new(src, dst);
         // 相同发起端与 ISN 的握手重传保留原流；SYN+ACK 不触发复用。
@@ -130,10 +154,16 @@ impl FlowEngine {
             }
         }
 
+        if self.table.len() >= self.table.max_flows()
+            && self.table.get(&key).is_none()
+            && let Some(&(_, oldest)) = self.idle_index.first()
+        {
+            self.close_flow(oldest, CloseReason::Evicted, &mut events);
+        }
         let flow = match self.table.get_or_create(&key, &src, pkt.timestamp) {
             Ok(f) => f,
             Err(FlowError::TableFull { .. }) => {
-                // 容量压力：静默丢弃该包的重组（事件面在 P6 增强）
+                debug_assert!(false, "已驱逐最旧流，流表应有空位");
                 return events;
             }
         };
@@ -145,11 +175,14 @@ impl FlowEngine {
         let buffers = self.buffers.entry(flow_id).or_insert_with(|| {
             flow.state = packet_model::TcpFlowState::Handshaking;
             FlowBuffers {
+                idle_at: now,
+                gap_due: [None; 2],
                 buffers: std::array::from_fn(|_| TcpStreamBuffer::new(self.reassembly_cfg.clone())),
             }
         });
         let buf = &mut buffers.buffers[direction.as_index()];
 
+        let previous_gap = buf.stats().gap_events;
         // 双向分别以 SYN 或 SYN+ACK 建立锚点。TFO 数据按限制 L3 跳过。
         if tcp.flags.syn {
             buf.on_syn(tcp.seq);
@@ -196,14 +229,29 @@ impl FlowEngine {
             flow.state = packet_model::TcpFlowState::FinWait;
         }
 
-        // 每条流只保留最新一项，较早时间戳的迟到包不能缩短空闲期限。
-        self.idle_index
-            .remove(&(flow.last_seen.as_nanos(), flow_id));
+        if live_at.is_some() {
+            let i = direction.as_index();
+            let due = &mut buffers.gap_due[i];
+            // 填上旧洞时，乱序缓冲可能仍有未交付段。新洞从本次阻塞时刻计时。
+            if (buf.pending_bytes() == 0 || buf.stats().gap_events != previous_gap)
+                && let Some(old) = due.take()
+            {
+                self.gap_index.remove(&(old, flow_id, i));
+            }
+            if buf.pending_bytes() != 0 && due.is_none() {
+                let deadline = now.saturating_add(self.reassembly_cfg.gap_timeout);
+                self.gap_index.insert((deadline, flow_id, i));
+                *due = Some(deadline);
+            }
+        }
+
+        self.idle_index.remove(&(buffers.idle_at, flow_id));
+        buffers.idle_at = buffers.idle_at.max(now);
         flow.last_seen = flow.last_seen.max(pkt.timestamp);
         if tcp.flags.rst {
             self.close_flow(flow_id, CloseReason::Rst, &mut events);
         } else {
-            self.idle_index.insert((flow.last_seen.as_nanos(), flow_id));
+            self.idle_index.insert((buffers.idle_at, flow_id));
         }
         events
     }
@@ -218,12 +266,34 @@ impl FlowEngine {
         events
     }
 
-    /// 空闲清扫：包时间推进后关闭超时流。
-    fn expire_idle(&mut self, now: Timestamp, events: &mut Vec<FlowEvent>) {
-        let now_nanos: u64 = now.as_nanos();
-        let timeout_nanos: u64 = u64::try_from(self.idle_timeout.as_nanos()).unwrap_or(u64::MAX);
-        while let Some(&(last, id)) = self.idle_index.iter().next() {
-            if now_nanos.saturating_sub(last) < timeout_nanos {
+    /// 实时空闲期间也推进定时器，只访问已到期的方向。
+    pub fn advance_live_time(&mut self, now: Duration) -> Vec<FlowEvent> {
+        let mut events = Vec::new();
+        while let Some(&(due, id, i)) = self.gap_index.first() {
+            if due > now {
+                break;
+            }
+            self.gap_index.pop_first();
+            let Some(state) = self.buffers.get_mut(&id) else {
+                continue;
+            };
+            let buf = &mut state.buffers[i];
+            let direction = [Direction::ClientToServer, Direction::ServerToClient][i];
+            push_reassembly_events(&mut events, id, direction, buf.on_gap_timeout());
+            state.gap_due[i] = None;
+            if buf.pending_bytes() > 0 {
+                let next = now.saturating_add(self.reassembly_cfg.gap_timeout);
+                state.gap_due[i] = Some(next);
+                self.gap_index.insert((next, id, i));
+            }
+        }
+        self.expire_idle(now, &mut events);
+        events
+    }
+
+    fn expire_idle(&mut self, now: Duration, events: &mut Vec<FlowEvent>) {
+        while let Some(&(last, id)) = self.idle_index.first() {
+            if now.saturating_sub(last) < self.idle_timeout {
                 break;
             }
             self.idle_index.remove(&(last, id));
@@ -244,7 +314,12 @@ impl FlowEngine {
         let Some(mut flow) = self.table.remove(&key) else {
             return false;
         };
-        self.idle_index.remove(&(flow.last_seen.as_nanos(), id));
+        self.idle_index.remove(&(buffers.idle_at, id));
+        for (i, due) in buffers.gap_due.into_iter().enumerate() {
+            if let Some(due) = due {
+                self.gap_index.remove(&(due, id, i));
+            }
+        }
 
         for dir in [Direction::ClientToServer, Direction::ServerToClient] {
             let buf = &mut buffers.buffers[dir.as_index()];

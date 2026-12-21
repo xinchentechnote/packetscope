@@ -42,7 +42,7 @@ pub struct AnalysisEngine {
     next_message_id: u64,
     /// UDP per_datagram framer（无流语义，单一实例）。
     udp_framer: Option<Box<dyn MessageFramer>>,
-    /// capture 统计终值（live 结束时由 Done 标记写入）。
+    /// 设备统计终值。回收采集线程时写入，不可用时保留 None。
     final_capture_stats: Option<packet_capture::CaptureStats>,
 }
 
@@ -54,10 +54,10 @@ impl AnalysisEngine {
 
     pub fn new(config: Config, registry: ProtocolRegistry) -> Self {
         Self {
+            flow_engine: config.flow_engine(),
             config,
             registry,
             session: Session::new(),
-            flow_engine: FlowEngine::default(),
             analyzer: None,
             framers: BTreeMap::new(),
             issues: Vec::new(),
@@ -100,7 +100,7 @@ impl AnalysisEngine {
         &self.config
     }
 
-    /// 配置可变引用（GUI 设置面板）。
+    /// 流表及重组器配置在下一次 reset_session 时生效。
     pub fn config_mut(&mut self) -> &mut Config {
         &mut self.config
     }
@@ -215,7 +215,7 @@ impl AnalysisEngine {
     /// 重置会话（重新分析 / 关闭文件）。
     pub fn reset_session(&mut self) {
         self.session = Session::new();
-        self.flow_engine = FlowEngine::default();
+        self.flow_engine = self.config.flow_engine();
         self.framers.clear();
         self.udp_framer = None;
         self.issues.clear();
@@ -253,9 +253,28 @@ impl AnalysisEngine {
     /// 单包入库 + pipeline（decode → flow/framer）；live/offline 共用路径。
     /// TCP 走流表 + 双向重组；UDP 走 per_datagram 直通 framer（无流语义）。
     pub fn ingest_packet(&mut self, pkt: &packet_model::CapturedPacket) -> Result<(), CoreError> {
-        let id = pkt.id;
-        self.session.push_packet(Arc::new(pkt.clone()));
-        let layers = self.session.decoded(id).cloned().unwrap_or_default();
+        self.ingest_at(pkt, None)
+    }
+
+    pub fn advance_live_time(&mut self, now: std::time::Duration) -> Result<(), CoreError> {
+        let events = self.flow_engine.advance_live_time(now);
+        self.handle_flow_events(events)
+    }
+
+    pub fn ingest_at(
+        &mut self,
+        pkt: &packet_model::CapturedPacket,
+        live_at: Option<std::time::Duration>,
+    ) -> Result<(), CoreError> {
+        if let Some(now) = live_at {
+            self.advance_live_time(now)?;
+        }
+        let id = self.session.push_packet(Arc::new(pkt.clone()));
+        let layers = self
+            .session
+            .decoded(id)
+            .cloned()
+            .ok_or(CoreError::MissingPacket(id))?;
         match (&layers.transport, &layers.ip) {
             (Some(TransportLayer::Tcp(tcp)), Some(ip)) => {
                 if self
@@ -267,8 +286,14 @@ impl AnalysisEngine {
                 }
                 let src = IpEndpoint::new(ip.src, tcp.src_port);
                 let dst = IpEndpoint::new(ip.dst, tcp.dst_port);
-                if let Some(pkt_ref) = self.session.packet(id) {
-                    let events = self.flow_engine.on_tcp_packet(pkt_ref, tcp, src, dst);
+                {
+                    let pkt_ref = self
+                        .session
+                        .packet(id)
+                        .ok_or(CoreError::MissingPacket(id))?;
+                    let events = self
+                        .flow_engine
+                        .on_tcp_packet_at(pkt_ref, tcp, src, dst, live_at);
                     self.handle_flow_events(events)?;
                 }
             }
@@ -444,6 +469,11 @@ impl AnalysisEngine {
                 }
                 FlowEvent::Closed { flow } => {
                     let flow = *flow;
+                    if flow.state
+                        == packet_model::TcpFlowState::Closed(packet_model::CloseReason::Evicted)
+                    {
+                        self.issues.push(StreamIssue::eviction(flow.id));
+                    }
                     for direction in [Direction::ClientToServer, Direction::ServerToClient] {
                         if let Some(mut state) =
                             self.framers.remove(&(flow.id.0, direction.as_index()))

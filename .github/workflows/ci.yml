@@ -35,17 +35,24 @@ jobs:
         run: cargo fmt --all --check
 
       # Windows：runner 无 Npcap SDK，关闭 default features（packet-capture
-      # 退化为 MockSource-only 构建，见 crates/packet-capture 的 feature 门控）
+      # 保留离线与模拟采集，见 crates/packet-capture 的 feature 门控）
       - name: Clippy
         shell: bash
         run: |
           EXTRA=""
           if [ "$RUNNER_OS" = "Windows" ]; then EXTRA="--no-default-features"; fi
-          cargo clippy --workspace --all-targets $EXTRA -- -D warnings
+          cargo clippy --locked --workspace --all-targets $EXTRA -- -D warnings
 
       - name: Test
         shell: bash
         run: |
           EXTRA=""
           if [ "$RUNNER_OS" = "Windows" ]; then EXTRA="--no-default-features"; fi
-          cargo test --workspace $EXTRA
+          cargo test --locked --workspace $EXTRA
+
+      - name: Smoke test loopback capture on Linux
+        if: runner.os == 'Linux' && github.event_name == 'push'
+        run: |
+          cargo build --locked -p packet-cli
+          sudo setcap cap_net_raw=ep target/debug/packetscope
+          python3 scripts/check-live.py target/debug/packetscope

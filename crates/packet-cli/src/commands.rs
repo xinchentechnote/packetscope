@@ -2,11 +2,10 @@
 //!
 //! 退出码契约（自动化友好，docs/architecture.md §11）：
 //! - `0` 正常完成且无解析失败；
-//! - `2` 完成但存在解析失败（truncated / bad checksum）；
+//! - `2` 完成但存在数据异常、丢包或校验失败；
 //! - 非零（anyhow 报告）= 系统错误（文件缺失、格式非法等）——由 main 统一映射 `1`。
 //!
-//! P1 起即可用的命令：`interfaces`；P2 新增：`analyze` / `decode`；
-//! 其余命令以明确的阶段提示失败 —— 桩就是桩，不产出伪装数据。
+//! 离线与实时分析共用消息详情解析和运行诊断。
 
 use anyhow::{Context, Result, bail};
 use std::{
@@ -15,34 +14,43 @@ use std::{
 };
 
 use crate::args::{Cli, Command};
+use packet_core::Config;
 
 /// 退出码：解析失败（truncated / checksum）。
 pub const EXIT_PARSE_FAILURES: u8 = 2;
 
 /// 运行命令；返回建议退出码。
 pub fn run(cli: Cli) -> Result<u8> {
+    let mut config = if let Some(path) = cli.config {
+        let src = std::fs::read_to_string(&path)
+            .with_context(|| format!("读取配置 {}", path.display()))?;
+        Config::parse_toml(&src).with_context(|| format!("解析配置 {}", path.display()))?
+    } else {
+        Config::default()
+    };
+    config.schema_paths.extend(cli.paths);
     match cli.command {
         Command::Interfaces => {
             list_interfaces()?;
             Ok(0)
         }
-        Command::Analyze(args) => analyze(args),
-        Command::Decode(args) => decode(args),
-        Command::Capture(args) => capture(args),
-        Command::Stream(args) => stream(args),
+        Command::Analyze(args) => analyze(args, config),
+        Command::Decode(args) => decode(args, config),
+        Command::Capture(args) => capture(args, config),
+        Command::Stream(args) => stream(args, config),
         Command::Validate(args) => validate_schema(&args.schema),
-        Command::Protocols(args) => protocols(args),
+        Command::Protocols => crate::protocols::list(&config.schema_paths),
         Command::Replay(_) => bail!("`replay` 将在 Phase 6 提供：按捕获时序回放与速度控制"),
     }
 }
 
 #[cfg(not(feature = "libpcap"))]
-fn capture(_args: crate::args::CaptureArgs) -> Result<u8> {
+fn capture(_args: crate::args::CaptureArgs, _config: Config) -> Result<u8> {
     bail!("当前构建未启用 libpcap（Windows 需安装 Npcap SDK 后以 default feature 构建）");
 }
 
 #[cfg(feature = "libpcap")]
-fn capture(args: crate::args::CaptureArgs) -> Result<u8> {
+fn capture(args: crate::args::CaptureArgs, config: Config) -> Result<u8> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
@@ -51,10 +59,14 @@ fn capture(args: crate::args::CaptureArgs) -> Result<u8> {
         anyhow::anyhow!("必须指定网卡（-i en0 或 `packetscope interfaces` 查看）")
     })?;
 
+    let sink = args.output.as_deref().map(output_target).transpose()?;
     // 协议（可选）
-    let mut engine = packet_core::AnalysisEngine::new_default();
+    let mut engine = packet_core::AnalysisEngine::new(config, Default::default());
     if let Some(protocol) = &args.protocol {
-        let path = locate_schema(protocol)?;
+        let path = crate::protocols::locate(protocol, &engine.config().schema_paths)?;
+        if sink.as_ref() == Some(&path.canonicalize()?) {
+            bail!("不能用抓包文件覆盖协议文件");
+        }
         load_schema(&mut engine, &path)?;
     }
 
@@ -85,73 +97,66 @@ fn capture(args: crate::args::CaptureArgs) -> Result<u8> {
         args.filter.as_deref().unwrap_or("无 BPF")
     );
 
-    // 落盘
-    let sink = args.output.clone();
-
-    // duration 到达即设 stop（max-packets 由结束统计判断）
-    if let Some(d) = args.duration {
-        let stop_limits = stop.clone();
-        std::thread::spawn(move || {
-            let start = Instant::now();
-            loop {
-                if stop_limits.load(Ordering::Relaxed) {
-                    break;
-                }
-                if start.elapsed().as_secs() >= d {
-                    stop_limits.store(true, Ordering::Relaxed);
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-        });
-    }
-
-    let run = packet_core::live::run_live(Box::new(source), engine, stop.clone(), sink.as_deref())?;
-
-    // 主线程：周期打印进度（每秒），stop 后 join
+    let options = packet_core::live::LiveOptions {
+        max_packets: args.max_packets,
+        duration: args.duration.map(std::time::Duration::from_secs),
+        ..Default::default()
+    };
+    let run = packet_core::live::run_live_with_options(
+        Box::new(source),
+        engine,
+        stop.clone(),
+        sink.as_deref(),
+        options,
+    )?;
     let counters = run.counters();
     let started = Instant::now();
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        if started.elapsed().as_secs() >= 1 {
+    let mut last = 0;
+    while !stop.load(Ordering::Relaxed) && !run.is_finished() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let elapsed = started.elapsed().as_secs();
+        if elapsed > last {
+            last = elapsed;
             eprintln!(
-                "[{:>4}s] packets={} flows={} messages={} qdrop={}",
-                started.elapsed().as_secs(),
+                "[{elapsed:>4}s] delivered={} processed={} flows={} messages={} qdrop={}",
+                counters.delivered.load(Ordering::Relaxed),
                 counters.processed.load(Ordering::Relaxed),
                 counters.flows_closed.load(Ordering::Relaxed),
                 counters.messages.load(Ordering::Relaxed),
-                counters.queue_dropped.load(Ordering::Relaxed),
+                counters.queue_dropped.load(Ordering::Relaxed)
             );
         }
     }
-
-    let engine = run.join()?;
-    let stats = engine.final_capture_stats();
-    let session = engine.session();
-    eprintln!();
-    eprintln!("=== 抓包结束 ===");
+    let (mut engine, report) = run.join_with_report()?;
+    let count = |n: Option<u64>| n.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into());
     eprintln!(
-        "处理 {} 包 / {} 流 / {} 消息；libpcap 丢包 {}（内核）+ {}（网卡）",
-        session.packet_count(),
-        session.finished_flows().count(),
-        session.message_count(),
-        stats.map(|s| s.dropped).unwrap_or(0),
-        stats.map(|s| s.dropped_by_interface).unwrap_or(0),
+        "抓包结束 delivered={} processed={} qdrop={} kernel_drop={} interface_drop={} flows={} messages={}",
+        report.delivered,
+        report.processed,
+        report.queue_dropped,
+        count(report.stats.map(|s| s.dropped)),
+        count(report.stats.map(|s| s.dropped_by_interface)),
+        engine.session().flow_count(),
+        engine.session().message_count()
     );
     if let Some(out) = &sink {
-        eprintln!("已保存 {}", out.display());
+        eprintln!("已保存 {} 包到 {}", report.delivered, out.display());
     }
-    Ok(0)
+    parse_details(&mut engine)?;
+    let summary = engine.summary();
+    print_diagnostics(&summary);
+    Ok(if report.has_loss() || summary.has_errors() {
+        EXIT_PARSE_FAILURES
+    } else {
+        0
+    })
 }
 
-fn stream(args: crate::args::StreamArgs) -> Result<u8> {
+fn stream(args: crate::args::StreamArgs, config: Config) -> Result<u8> {
     use packet_core::session::StreamChunk;
     use packet_model::{Direction, StreamIntegrity};
 
-    let mut engine = packet_core::AnalysisEngine::new_default();
+    let mut engine = packet_core::AnalysisEngine::new(config, Default::default());
     let source = packet_capture::open_offline(&args.input)?;
     engine.run_offline(source)?;
     let session = engine.session();
@@ -161,7 +166,7 @@ fn stream(args: crate::args::StreamArgs) -> Result<u8> {
         .finished_flow(flow_id)
         .or_else(|| session.flow(flow_id))
     else {
-        let total = session.finished_flows().count() + session.flows().count();
+        let total = session.flow_count();
         bail!(
             "流 {} 不存在（该文件共 {} 条流；用 `analyze` 查看 Flow 列）",
             args.flow_id,
@@ -291,46 +296,6 @@ fn validate_schema(path: &std::path::Path) -> Result<u8> {
     }
 }
 
-fn protocols(args: crate::args::ProtocolsArgs) -> Result<u8> {
-    // 搜索路径：--paths 参数 + 默认 ./protocols
-    let mut paths = args.paths.clone();
-    if paths.is_empty() {
-        paths.push(std::path::PathBuf::from("./protocols"));
-    }
-    let mut found = 0usize;
-    for dir in &paths {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().is_some_and(|e| e == "psl") {
-                let src = match std::fs::read_to_string(&p) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
-                match packet_dsl::parse(&src) {
-                    Ok(schema) => {
-                        let valid = packet_dsl::validate(&schema).is_ok();
-                        println!(
-                            "{:<16} {:<8} {} {}",
-                            schema.name,
-                            schema.version,
-                            if valid { "✓" } else { "✗ invalid" },
-                            p.display()
-                        );
-                        found += 1;
-                    }
-                    Err(e) => println!("{:<16} {:<8} 解析失败: {e} {}", "-", "-", p.display()),
-                }
-            }
-        }
-    }
-    println!();
-    println!("共 {found} 个协议");
-    Ok(0)
-}
-
 fn load_schema(engine: &mut packet_core::AnalysisEngine, path: &Path) -> Result<()> {
     let src = std::fs::read_to_string(path).with_context(|| format!("读取 {}", path.display()))?;
     let name = engine.load_protocol(&src, &path.display().to_string())?;
@@ -338,7 +303,7 @@ fn load_schema(engine: &mut packet_core::AnalysisEngine, path: &Path) -> Result<
     Ok(())
 }
 
-fn analyze(args: crate::args::AnalyzeArgs) -> Result<u8> {
+fn analyze(args: crate::args::AnalyzeArgs, config: Config) -> Result<u8> {
     if args.display_filter.is_some() {
         bail!("--display-filter 的完整语法将在 Phase 6 提供（当前唯一可用值为省略该参数）");
     }
@@ -346,7 +311,7 @@ fn analyze(args: crate::args::AnalyzeArgs) -> Result<u8> {
         bail!("--stream-id 将在后续阶段提供（TCP 流分析已由 stream 命令覆盖）");
     }
 
-    let mut engine = packet_core::AnalysisEngine::new_default();
+    let mut engine = packet_core::AnalysisEngine::new(config, Default::default());
     let input = args.input.canonicalize()?;
     let output = args.output.as_deref().map(output_target).transpose()?;
     let stats = args.summary.as_deref().map(output_target).transpose()?;
@@ -357,7 +322,7 @@ fn analyze(args: crate::args::AnalyzeArgs) -> Result<u8> {
         bail!("输入、输出和摘要文件必须使用不同路径");
     }
     if let Some(protocol) = &args.protocol {
-        let path = locate_schema(protocol)?;
+        let path = crate::protocols::locate(protocol, &engine.config().schema_paths)?;
         let schema = path.canonicalize()?;
         if output.as_ref() == Some(&schema) || stats.as_ref() == Some(&schema) {
             bail!("不能用输出或摘要覆盖协议文件");
@@ -366,11 +331,7 @@ fn analyze(args: crate::args::AnalyzeArgs) -> Result<u8> {
     }
     let source = packet_capture::open_offline(&args.input)?;
     engine.run_offline(source)?;
-    if engine.has_protocol() {
-        for i in 1..=engine.session().message_count() {
-            engine.parse_message_detail(packet_model::MessageId(i as u64))?;
-        }
-    }
+    parse_details(&mut engine)?;
     let summary = engine.summary();
     // 两个文件先全部写入并刷新，再逐个原子替换。stdout 不可回滚。
     let results = write_output(output.as_deref(), |out| {
@@ -387,10 +348,32 @@ fn analyze(args: crate::args::AnalyzeArgs) -> Result<u8> {
     if let (Some(file), Some(path)) = (results, output) {
         file.persist(path)?;
     }
+    print_diagnostics(&summary);
+    Ok(if summary.has_errors() {
+        EXIT_PARSE_FAILURES
+    } else {
+        0
+    })
+}
+
+fn parse_details(engine: &mut packet_core::AnalysisEngine) -> Result<()> {
+    if engine.has_protocol() {
+        for i in 1..=engine.session().message_count() {
+            engine.parse_message_detail(packet_model::MessageId(i as u64))?;
+        }
+    }
+    Ok(())
+}
+
+fn print_diagnostics(summary: &packet_core::RunSummary<'_>) {
     for issue in summary.stream_issues {
+        let offset = issue
+            .stream_offset
+            .map(|n| format!(" stream_offset={n}"))
+            .unwrap_or_default();
         eprintln!(
-            "[{}] flow={} dir={} stream_offset={} {}",
-            issue.code, issue.flow_id, issue.direction, issue.stream_offset, issue.reason
+            "[{}] flow={} dir={}{offset} {}",
+            issue.code, issue.flow_id, issue.direction, issue.reason
         );
     }
     if let Some(t) = &summary.unmatched_transport {
@@ -408,11 +391,6 @@ fn analyze(args: crate::args::AnalyzeArgs) -> Result<u8> {
         summary.skipped_transport,
         summary.stream_issues.len()
     );
-    Ok(if summary.has_errors() {
-        EXIT_PARSE_FAILURES
-    } else {
-        0
-    })
 }
 
 fn output_target(path: &Path) -> Result<PathBuf> {
@@ -561,41 +539,6 @@ fn write_analysis(
     Ok(())
 }
 
-/// 按 CLI 值定位 Schema 文件：先直接路径，再 protocols/ 与 ./ 下按名查找。
-fn locate_schema(protocol: &str) -> anyhow::Result<std::path::PathBuf> {
-    let direct = std::path::PathBuf::from(protocol);
-    if direct.exists() {
-        return Ok(direct);
-    }
-    for dir in ["./protocols", "./protocols/examples", "./"] {
-        let candidate = std::path::PathBuf::from(dir).join(format!("{protocol}.psl"));
-        if candidate.exists() {
-            return Ok(candidate);
-        }
-        // 大写名文件（SSE_ORDER.psl）
-        let candidate = std::path::PathBuf::from(dir).join(format!("{protocol}.psl"));
-        let _ = candidate;
-    }
-    // 目录递归按名查找（protocol NAME 与文件名不必一致）
-    for dir in ["./protocols", "./"] {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().is_some_and(|e| e == "psl")
-                    && let Ok(src) = std::fs::read_to_string(&p)
-                    && let Ok(schema) = packet_dsl::parse(&src)
-                    && schema.name.eq_ignore_ascii_case(protocol)
-                {
-                    return Ok(p);
-                }
-            }
-        }
-    }
-    Err(anyhow::anyhow!(
-        "Schema '{protocol}' 未找到（按名查找 ./protocols/ 下 .psl，或直接给文件路径）"
-    ))
-}
-
 /// 字段树 → JSON（analyze --format json）。
 fn fields_to_json(fields: &[packet_model::DecodedField]) -> serde_json::Value {
     serde_json::Value::Array(
@@ -700,14 +643,14 @@ fn write_fields(
     Ok(())
 }
 
-fn decode(args: crate::args::DecodeArgs) -> Result<u8> {
+fn decode(args: crate::args::DecodeArgs, config: Config) -> Result<u8> {
     use packet_core::export::{format_packet_detail, packet_to_json};
 
     if args.protocol.is_some() {
-        bail!("--protocol 将在 Phase 4 提供（DSL 协议解析）");
+        bail!("decode 暂不支持 --protocol，请使用 analyze -p 解析重组后的消息");
     }
 
-    let mut engine = packet_core::AnalysisEngine::new_default();
+    let mut engine = packet_core::AnalysisEngine::new(config, Default::default());
     let source = packet_capture::open_offline(&args.input)?;
     engine.run_offline(source)?;
     let session = engine.session();

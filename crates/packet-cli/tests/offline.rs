@@ -338,3 +338,68 @@ fn output_cannot_overwrite_schema_or_summary() {
     assert_eq!(err.status.code(), Some(1));
     assert!(!result.exists());
 }
+
+#[test]
+fn nested_protocol_names_and_duplicates_are_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let custom = dir.path().join("schemas");
+    let nested = custom.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let path = nested.join("alias.psl");
+    std::fs::copy(CHAT, &path).unwrap();
+    let input = dir.path().join("input.pcap");
+    write_capture(&input, streams::chat());
+    let invoke = |args: &[&str]| {
+        cli()
+            .current_dir(dir.path())
+            .args(args)
+            .arg("--paths")
+            .arg(&custom)
+            .output()
+            .unwrap()
+    };
+    let list = invoke(&["protocols"]);
+    assert!(list.status.success());
+    assert!(String::from_utf8_lossy(&list.stdout).contains("CHAT"));
+    let run = |name: &str| {
+        invoke(&[
+            "analyze",
+            "-i",
+            "input.pcap",
+            "-p",
+            name,
+            "--format",
+            "json",
+        ])
+    };
+    for name in ["chat", "CHAT", "alias"] {
+        let out = run(name);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["status"],
+            "success"
+        );
+    }
+    std::fs::copy(CHAT, custom.join("another.psl")).unwrap();
+    assert_eq!(invoke(&["protocols"]).status.code(), Some(2));
+    assert_eq!(run("CHAT").status.code(), Some(1));
+    assert!(run(path.to_str().unwrap()).status.success());
+}
+
+#[test]
+fn config_limits_reach_the_reassembler() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.pcap");
+    write_capture(&input, streams::overlapping_fill());
+    let config = dir.path().join("options.toml");
+    std::fs::write(&config, "reassembly_pending_limit_bytes = 1\n").unwrap();
+    let out = cli()
+        .arg("--config")
+        .arg(&config)
+        .args(["analyze", "-i"])
+        .arg(input)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("overflow"));
+}

@@ -33,7 +33,7 @@ pub use live::LiveCaptureSource;
 pub use mock::MockSource;
 pub use offline::PcapFileSource;
 pub use pcapng::{BufReaderWrap, PcapngFileSource};
-pub use source::{CaptureSource, CaptureStats};
+pub use source::{CapturePoll, CaptureSource, CaptureStats};
 
 use std::fs::File;
 use std::io::{BufReader, Read};

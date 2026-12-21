@@ -26,6 +26,8 @@ pub struct Config {
     pub reassembly_gap_timeout_ms: u64,
     /// 单方向乱序缓冲上限（字节）。
     pub reassembly_pending_limit_bytes: usize,
+    /// TCP 连接空闲关闭时间（毫秒）。
+    pub flow_idle_timeout_ms: u64,
     /// 流表容量上限。
     pub max_flows: usize,
 }
@@ -38,11 +40,25 @@ impl Default for Config {
             reassembly_gap_timeout_ms: 5_000,
             reassembly_pending_limit_bytes: 4 * 1024 * 1024,
             max_flows: 100_000,
+            flow_idle_timeout_ms: 300_000,
         }
     }
 }
 
 impl Config {
+    pub(crate) fn flow_engine(&self) -> packet_flow::FlowEngine {
+        use std::time::Duration;
+        packet_flow::FlowEngine::with_capacity(
+            packet_flow::ReassemblyConfig {
+                gap_timeout: Duration::from_millis(self.reassembly_gap_timeout_ms),
+                pending_limit_bytes: self.reassembly_pending_limit_bytes,
+                ..Default::default()
+            },
+            Duration::from_millis(self.flow_idle_timeout_ms),
+            self.max_flows,
+        )
+    }
+
     /// 从 TOML 文本加载。
     pub fn parse_toml(text: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(text)

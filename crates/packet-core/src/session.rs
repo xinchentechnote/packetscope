@@ -27,13 +27,15 @@ pub struct StreamChunk {
 /// 分析会话。
 pub struct Session {
     packets: Vec<Arc<CapturedPacket>>,
+    /// 连续会话 ID 到采集序号（落盘记录号）的映射。
+    source_ids: Vec<PacketId>,
     /// 与 `packets` 平行的解码结果（`decoded[id-1]` 对应 `packets[id-1]`）。
     decoded: Vec<Arc<DecodedLayers>>,
     /// 重组流数据：flow_id → [C→S chunks, S→C chunks]（按 offset 升序追加）。
     stream_chunks: rustc_hash::FxHashMap<FlowId, [Vec<StreamChunk>; 2]>,
     /// 已关闭流的终态快照（Follow Stream / Flows 列表数据源）。
     finished_flows: BTreeMap<FlowId, TcpFlow>,
-    /// `packets[id-1]` 的下标映射（与 `PacketId` 从 1 起的单调约定一致）。
+    /// 按会话流 ID 排序的查询索引。
     flows: BTreeMap<FlowId, TcpFlow>,
     messages: Vec<Arc<DecodedMessage>>,
     first_timestamp: Option<Timestamp>,
@@ -50,6 +52,7 @@ impl Session {
     pub fn new() -> Self {
         Self {
             packets: Vec::new(),
+            source_ids: Vec::new(),
             decoded: Vec::new(),
             stream_chunks: rustc_hash::FxHashMap::default(),
             finished_flows: BTreeMap::new(),
@@ -60,13 +63,13 @@ impl Session {
         }
     }
 
-    /// 追加一条报文。要求 ID 连续单调（从 1 开始），debug 构建下断言该契约。
-    pub fn push_packet(&mut self, pkt: Arc<CapturedPacket>) {
-        debug_assert_eq!(
-            pkt.id.0 as usize,
-            self.packets.len() + 1,
-            "PacketId 必须从 1 开始连续分配（由 capture 层保证）"
-        );
+    /// 以入库顺序分配会话 ID。队列拥塞会使源序号不连续。
+    pub fn push_packet(&mut self, mut pkt: Arc<CapturedPacket>) -> PacketId {
+        self.source_ids.push(pkt.id);
+        let id = PacketId(self.packets.len() as u64 + 1);
+        if pkt.id != id {
+            Arc::make_mut(&mut pkt).id = id;
+        }
         if self.first_timestamp.is_none() {
             self.first_timestamp = Some(pkt.timestamp);
         }
@@ -74,6 +77,13 @@ impl Session {
         let decoded = Arc::new(packet_decode::decode(pkt.link_type, &pkt));
         self.packets.push(pkt);
         self.decoded.push(decoded);
+        id
+    }
+
+    pub fn source_packet_id(&self, id: PacketId) -> Option<PacketId> {
+        self.source_ids
+            .get(usize::try_from(id.0.checked_sub(1)?).ok()?)
+            .copied()
     }
 
     /// 按序号取报文（O(1)）。

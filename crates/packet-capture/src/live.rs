@@ -2,7 +2,7 @@
 //!
 //! 设计（docs/architecture.md §9.1，ADR-1 同步模型）：
 //! - **非阻塞轮询**：`setnonblock` + `next_packet()`；无包返回
-//!   `Error::NoMorePackets`（pcap crate 2.5 语义）→ 短睡眠继续，
+//!   `Error::TimeoutExpired`（pcap crate 2.5 语义）→ 短睡眠继续，
 //!   `stop` 信号在该循环内被检查（读超时方案的超时行为跨平台不确定，
 //!   非阻塞轮询行为完全确定）；
 //! - BPF 过滤在 Active 句柄上应用（`pcap_compile` 失败 → `InvalidFilter`）；
@@ -22,7 +22,7 @@ use packet_model::{CapturedPacket, LinkType, PacketId, Timestamp};
 
 use crate::config::CaptureConfig;
 use crate::error::CaptureError;
-use crate::source::{CaptureSource, CaptureStats};
+use crate::source::{CapturePoll, CaptureSource, CaptureStats};
 
 /// 实时抓包源。
 pub struct LiveCaptureSource {
@@ -30,8 +30,7 @@ pub struct LiveCaptureSource {
     stop: Arc<AtomicBool>,
     link_type: LinkType,
     next_id: u64,
-    /// 上次快照的 libpcap 累计计数。
-    last_libpcap: (u64, u64, u64),
+    snaplen: u32,
     /// 累计统计（libpcap 语义：received/dropped 均为累计值）。
     stats: CaptureStats,
     /// 轮询间隔（非阻塞无包时的睡眠）。
@@ -49,6 +48,15 @@ impl LiveCaptureSource {
             CaptureError::InterfaceNotFound("未指定网卡（用 `packetscope interfaces` 查看）".into())
         })?;
 
+        if !(1..=262_144).contains(&cfg.snaplen)
+            || cfg
+                .buffer_size
+                .is_some_and(|n| n == 0 || n > i32::MAX as u32)
+        {
+            return Err(CaptureError::Libpcap(
+                "snaplen 应在 1..=262144，buffer_size 应为正 i32".into(),
+            ));
+        }
         // 设备解析（名字匹配）
         let devices = pcap::Device::list().map_err(|e| CaptureError::Libpcap(e.to_string()))?;
         let device = devices
@@ -91,7 +99,7 @@ impl LiveCaptureSource {
             stop,
             link_type,
             next_id: 1,
-            last_libpcap: (0, 0, 0),
+            snaplen: cfg.snaplen,
             stats: CaptureStats::default(),
             poll_interval: Duration::from_millis(2),
         })
@@ -108,64 +116,63 @@ impl LiveCaptureSource {
     pub fn stop_handle(&self) -> Arc<AtomicBool> {
         self.stop.clone()
     }
-
-    /// 刷新 libpcap 累计统计。
-    fn refresh_stats(&mut self) {
-        if let Ok(s) = self.cap.stats() {
-            self.last_libpcap = (
-                u64::from(s.received),
-                u64::from(s.dropped),
-                u64::from(s.if_dropped),
-            );
-            // received 以本源交付计数为准（BPF 过滤后 libpcap received
-            // 含被过滤包；分析侧语义 = 实际处理的包数）
-            self.stats.received = self.next_id - 1;
-            self.stats.dropped = self.last_libpcap.1;
-            self.stats.dropped_by_interface = self.last_libpcap.2;
-        }
-    }
 }
 
 impl CaptureSource for LiveCaptureSource {
     fn next_packet(&mut self) -> Result<Option<CapturedPacket>, CaptureError> {
-        // stop 检查：非阻塞轮询 + 短睡眠（读超时方案行为跨平台不确定）
         loop {
-            if self.stop.load(Ordering::Relaxed) {
-                self.refresh_stats();
-                return Ok(None); // EOF 语义：capture 循环退出
+            match self.poll_packet()? {
+                CapturePoll::Packet(pkt) => return Ok(Some(pkt)),
+                CapturePoll::Idle => continue,
+                CapturePoll::End => return Ok(None),
             }
-            match self.cap.next_packet() {
-                Ok(pkt) => {
-                    let id = PacketId(self.next_id);
-                    self.next_id += 1;
-                    self.stats.received += 1;
-                    let ts = Timestamp::from_unix_parts(
-                        pkt.header.ts.tv_sec.max(0) as u64,
-                        u64::try_from(pkt.header.ts.tv_usec).unwrap_or(0),
-                        packet_model::TimestampResolution::Micros,
-                    );
-                    return Ok(Some(CapturedPacket {
-                        id,
-                        timestamp: ts,
-                        interface_id: 0,
-                        link_type: self.link_type,
-                        captured_len: pkt.header.caplen,
-                        original_len: pkt.header.len,
-                        data: Bytes::copy_from_slice(pkt.data),
-                    }));
-                }
-                Err(pcap::Error::NoMorePackets) => {
-                    // 非阻塞模式无包：睡一个轮询间隔继续
-                    std::thread::sleep(self.poll_interval);
-                }
-                Err(e) => {
-                    // 真错误：记录当前统计并继续轮询（瞬时错误不终止
-                    // capture；stop 信号是唯一退出路径）
-                    self.refresh_stats();
-                    let _ = e;
-                    std::thread::sleep(self.poll_interval);
-                }
+        }
+    }
+
+    fn snaplen(&self) -> u32 {
+        self.snaplen
+    }
+
+    fn final_stats(&mut self) -> Result<CaptureStats, CaptureError> {
+        let stats = self
+            .cap
+            .stats()
+            .map_err(|e| CaptureError::Libpcap(e.to_string()))?;
+        self.stats.dropped = u64::from(stats.dropped);
+        self.stats.dropped_by_interface = u64::from(stats.if_dropped);
+        Ok(self.stats)
+    }
+
+    fn poll_packet(&mut self) -> Result<CapturePoll, CaptureError> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(CapturePoll::End);
+        }
+        match self.cap.next_packet() {
+            Ok(pkt) => {
+                let id = PacketId(self.next_id);
+                self.next_id += 1;
+                self.stats.received += 1;
+                let ts = Timestamp::from_unix_parts(
+                    pkt.header.ts.tv_sec.max(0) as u64,
+                    u64::try_from(pkt.header.ts.tv_usec).unwrap_or(0),
+                    packet_model::TimestampResolution::Micros,
+                );
+                Ok(CapturePoll::Packet(CapturedPacket {
+                    id,
+                    timestamp: ts,
+                    interface_id: 0,
+                    link_type: self.link_type,
+                    captured_len: pkt.header.caplen,
+                    original_len: pkt.header.len,
+                    data: Bytes::copy_from_slice(pkt.data),
+                }))
             }
+            Err(pcap::Error::TimeoutExpired) => {
+                std::thread::sleep(self.poll_interval);
+                Ok(CapturePoll::Idle)
+            }
+            Err(pcap::Error::NoMorePackets) => Ok(CapturePoll::End),
+            Err(e) => Err(CaptureError::Libpcap(e.to_string())),
         }
     }
 

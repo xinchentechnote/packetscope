@@ -391,9 +391,9 @@ push_segment(seq, payload):
   与 pending 存在字节冲突     → OverlapMismatch 标出本段首个冲突偏移，已交付区不回读
 ```
 
-**交付策略**。默认严格按序交付。缺口后的数据留在 `pending`，直到补洞或流清算。清算时先发出 `GapAbandoned`，再交付缺口后的数据。未补齐的区间记入 `Missing`，缓存发生过溢出时终态为 `Overflowed`。流诊断由 `AnalysisEngine::summary()` 汇总，独立的实时缺口定时器见[优化计划](optimization-plan.md) T08。
+**交付策略**。默认严格按序交付。缺口后的数据留在 `pending`，直到补洞、实时等待超时或流清算。清算时先发出 `GapAbandoned`，再交付缺口后的数据。未补齐的区间记入 `Missing`，缓存发生过溢出时终态为 `Overflowed`。流诊断由 `AnalysisEngine::summary()` 汇总，实时缺口按方向独立计时，后续新洞重新开始等待。
 
-**内存与上限**。单方向缓存超过上限（默认 4 MiB）时，丢弃流偏移最小的乱序段并发出 `BufferOverflow`。流表满时目前拒绝新流。按空闲时间驱逐并报告 `Evicted` 属于 T08。
+**内存与上限**。单方向缓存超过上限（默认 4 MiB）时，丢弃流偏移最小的乱序段并发出 `BufferOverflow`。流表满时先清理已超时的连接，再驱逐最久未活动的连接。后者生成 `Evicted` 快照及 `flow_evicted` 诊断。
 
 **流生命周期**。规范化四元组通过 `FxHashMap` 查找。同发起端同 ISN 的 SYN 重传保留原流，其他裸 SYN 命中已有流时关闭旧流并标记 `Reuse`。SYN+ACK 为发送方建立独立序列空间。FIN 在数据齐备时关闭对应方向，流快照在 RST、复用、空闲超时或捕获结束清算时生成。每流仅维护最新活动时间索引，默认空闲阈值为 300 秒。
 
@@ -542,22 +542,25 @@ flowchart LR
 
 ### 9.1 线程模型
 
-**离线分析（CLI `analyze`）**：单线程顺序 pipeline（`for pkt in src { … }`）。理由：libpcap offline 读取是顺序 I/O，解析是纯 CPU，单线程已达 I/O 上界；多线程引带来的 reorder 复杂度远超收益。`--threads`（分片并行解析大文件）列为 Phase 7 优化项。
+**离线分析**　CLI 顺序读取 pcap 或 pcapng，用报文时间驱动 TCP 空闲清理，未补齐的缺口留至流关闭清算。
 
-**实时抓包（CLI `capture` / GUI）**：三线程 + 界定 channel：
+**实时采集**　[LiveRun](../crates/packet-core/src/live.rs) 持有两个工作线程的句柄。CLI 主线程读取进度，响应 Ctrl-C 和工作线程结束。
 
 ```mermaid
 flowchart LR
-    T1["capture 线程<br/>pcap_next() 阻塞循环"] -->|"bounded(8192)<br/>drop-oldest + 计数"| Q1[queue]
-    Q1 --> T2["analysis 线程<br/>decode→flow→reasm→frame→parse→Session"]
-    T2 -->|"bounded(16384)"| Q2[queue]
-    Q2 --> T3["sink 线程：pcap 落盘（savefile）"]
-    T2 -->|"SessionEvent（Arc 共享，浅拷贝）"| UI["UI 线程（GUI）每帧 drain 预算 10k 条"]
+    A["采集线程 · 非阻塞轮询"] --> B["按需写入 pcap"]
+    B --> C{"有界队列有空位"}
+    C -->|是| D["分析线程 · 解码与重组"]
+    C -->|否| E["跳过本包分析，qdrop 加一"]
+    D --> F["Session · 连续分配 ID"]
+    D --> G["空闲时推进定时器"]
+    G --> D
 ```
 
-- 背压策略：**UI 慢不拖慢抓包**——analysis 线程只把轻量事件（`Arc<DecodedMessage>` 句柄等）推给 UI，UI 每帧有 drain 预算，超预算数据滞留队列下一帧继续（GUI 列表用「追加条目」而非全量重绘）。
-- 暂停 = UI 停止 drain（capture/analysis 继续跑，数据进文件与 Session）；恢复 = 继续 drain。与 Wireshark 语义一致。
-- **不用 Tokio**（ADR-1）：libpcap 是阻塞 C API；pipeline 是线性 push；pcap crate 的 `capture-stream` feature 会拖入 tokio。线程 + `crossbeam-channel`（bounded）足够且更易测试。异步留给未来插件网络 IO，不进内核。
+- 采集线程每次轮询前检查停止信号、时长和数量上限。设备暂时无包返回 `Idle`。真正的读取错误终止生产。每包携带到达时的单调时间，分析线程在队列空闲时每 20 ms 检查缺口和连接超时。报文原始时间戳只用于展示和文件记录。
+- 队列默认容纳 8192 包。`Session::source_packet_id` 将连续会话 ID 映射回采集序号，对应成功保存的 pcap 记录号。队列断开属于执行错误。
+- 退出时采集方关闭发送端并刷新文件。分析方排空队列后调用与离线共用的 `AnalysisEngine::finish`，重复调用不会重复交付。主线程回收两端，汇总错误并核对 `delivered = processed + qdrop`。读取统计失败时设备计数显示未知。
+- 运行时配置由创建引擎和重置会话时的 `Config` 决定。重置清除计时器、流表、消息 ID、双向分帧器、UDP 缓存和诊断，保留协议注册表。切换协议重新分析前调用 `reset_session`。
 
 ### 9.2 数据流（离线全链路）
 
@@ -607,13 +610,15 @@ flowchart LR
 | 命令 | 关键参数 | 说明 |
 | --- | --- | --- |
 | `packetscope interfaces` | — | 网卡列表（名称/描述/地址），JSON 可输出 |
-| `packetscope capture` | `-i/--interface, -f/--filter(BPF), -o/--output, -p/--protocol, --max-packets, --duration, --buffer-size, --snaplen, --format(text/json)` | 实时抓包+实时解析+落盘；Ctrl-C 优雅停止并输出统计 |
+| `packetscope capture` | `-i/--interface, -f/--filter(BPF), -o/--output, -p/--protocol, --max-packets, --duration, --buffer-size, --snaplen` | 实时采集和落盘。数量、时长和 Ctrl-C 取最早触发者。丢包或解析异常返回 2，执行失败返回 1 |
 | `packetscope analyze` | `-i/--input, -p/--protocol, --format(text/json), -o/--output, --summary` | 离线分析。省略协议时按报文输出，选择协议时按消息输出。CSV、显示过滤和指定流分析尚未开放 |
 | `packetscope stream` | `--input, --flow-id, --direction, --format(raw/ascii/annotated/json)` | Follow TCP Stream：raw 双向字节+方向标注+缺失/重传注记 |
-| `packetscope decode` | `--input, --packet-id, --protocol, --format(text/json)` | 单包/单消息深解析（含字段树+偏移） |
+| `packetscope decode` | `--input, --packet-id, --protocol, --format(text/json)` | 单包分层解码，协议消息使用 `analyze -p` |
 | `packetscope validate` | `--schema` | PSL 静态校验，错误带行列/offset |
-| `packetscope protocols` | `--paths` | 已注册协议/Schema 列表（名称/版本/端口/来源） |
+| `packetscope protocols` | `--paths` | 按名称、版本、校验状态和来源列出协议。与 `-p` 共用递归搜索及重名检测 |
 | `packetscope replay` | `--input, --speed(realtime/Nx/step), --window` | 按捕获时序回放（驱动 pipeline 复用；GUI 可视化选项在 P7） |
+
+全局 `--config` 读取指定 TOML，`--paths` 可重复追加目录。默认搜索工作目录和程序目录下的 `protocols`，搜索时对规范路径去重。协议重名时拒绝猜测，使用显式文件路径消除歧义。
 
 **P5.1 离线输出契约**　`analyze` 的 JSON Lines 数据与 stderr 诊断分离。消息的 `error.offset` 相对消息起点，`stream_offset` 相对该方向的 TCP 流起点，UDP 的流号和方向为空。字段错误递归汇总为 `partial`，完整解析失败为 `failed`。在 `--summary` 写出的 [RunSummary](../crates/packet-core/src/outcome.rs) 中，`stream_issues` 记录异常代码、阶段、方向和流偏移。区间为左闭右开，`resume_at` 表示已知的恢复边界，残帧总长未知时省略 `expected`。
 

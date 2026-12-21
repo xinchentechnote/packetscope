@@ -381,3 +381,25 @@ fn fin_reveals_missing_tail_without_pending() {
     assert_eq!(b.delivered_bytes(), 3);
     assert!(b.on_idle_timeout().is_empty());
 }
+
+#[test]
+fn timed_out_ranges_survive_late_retransmission_and_close() {
+    let mut b = buf();
+    b.on_syn(100);
+    b.on_segment(104, Bytes::from_static(b"d"), PKT, TS);
+    b.on_segment(107, Bytes::from_static(b"g"), PKT, TS);
+    let first = b.on_gap_timeout();
+    assert_eq!(first[0], ReassemblyEvent::GapAbandoned { from: 0, to: 3 });
+    assert_eq!(data_of(&first), [(3, b"d".to_vec())]);
+    assert!(data_of(&b.on_segment(101, Bytes::from_static(b"abc"), PKT, TS)).is_empty());
+    assert_eq!(data_of(&b.on_gap_timeout()), [(6, b"g".to_vec())]);
+    b.on_fin(108);
+    assert_eq!(
+        b.integrity(),
+        &StreamIntegrity::Missing {
+            ranges: vec![GapRange { start: 0, len: 3 }, GapRange { start: 4, len: 2 }]
+        }
+    );
+    assert!(b.on_gap_timeout().is_empty());
+    assert!(b.on_idle_timeout().is_empty());
+}

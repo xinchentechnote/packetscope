@@ -23,6 +23,11 @@ pub enum CoreError {
     #[error("该功能将在 {phase} 提供")]
     NotImplemented { phase: &'static str },
 
+    #[error("实时采集失败: {0}")]
+    Live(String),
+    #[error("会话缺少报文或解码结果 {0}")]
+    MissingPacket(packet_model::PacketId),
+
     /// 配置错误。
     #[error("配置错误: {0}")]
     Config(String),

@@ -8,7 +8,7 @@ use rustc_hash::FxHashMap;
 /// 流表操作错误。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FlowError {
-    /// 流表容量已满。Phase 3 将实现空闲驱逐策略代替直接报错。
+    /// 流表容量已满。FlowEngine 创建新流前会先按空闲时间驱逐。
     #[error("流表已满（max {max}），拒绝新建流")]
     TableFull { max: usize },
 }

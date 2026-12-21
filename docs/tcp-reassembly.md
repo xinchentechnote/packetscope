@@ -28,6 +28,7 @@ on_segment(seq, payload):
                           部分重叠 → 以 next_seq 起归一化为伪新段走裁剪路径，随即 drain
 on_fin(fin_seq)         → next_seq == fin_seq 且无 pending → 关闭（Complete）；
                           否则等待（数据未齐）
+on_gap_timeout()        → 放弃当前阻塞洞，交付连续段，保留已放弃区间并为下一洞单独计时
 on_rst()                → 放弃洞 + 按序交付 pending + 关闭（Overflowed 优先于 Missing/Complete）
 on_idle_timeout()       → 同 RST 清算（离线 EOF / live 超时共用），关闭原因按 FIN 有无区分
 ```
@@ -46,7 +47,7 @@ on_idle_timeout()       → 同 RST 清算（离线 EOF / live 超时共用）�
 | L4 | PAWS 时间戳防回绕未实现；依赖 wrapping 差值 + 窗口 < 2³¹ 前提 | P3 固有 | 极端场景（>2 GiB 未确认窗口）存在序列号歧义，实抓环境不可达 |
 | L5 | 序列号歧义窗口恰好在 ±2³¹ 边界的段按负差值处理 | P3 固有 | 同 L4 |
 | L6 | 同发起端同 ISN 的裸 SYN 视为重传，其他新裸 SYN 触发复用。SYN+ACK 只为发送方建立锚点 | P3 简化 | 同 key 快速重开连接的旧流尾部迟到段会落到新流（严格模式判为乱序/洞） |
-| L7 | 按 TCP 包时间戳驱动空闲清扫，每流只保留最大时间戳。实时独立计时见 T08 | P3 已实现 | 无新 TCP 包时尚不会主动清扫 |
+| L7 | 离线按 TCP 包时间戳清扫，实时按单调时间驱动空闲及缺口超时 | P5.2 已实现 | 实时队列空闲时每 20 ms 检查一次，实际触发受线程调度影响 |
 | L8 | 零窗口探测、拥塞事件、urgent pointer 不解析 | P3 固有 | 不影响重组 |
 | L9 | buffer 上限触发后丢弃流偏移最小的乱序段 | P3 已实现 | 上限场景洞扩大（BufferOverflow 事件 + Overflowed integrity） |
 | L10 | `stream_offset` 在洞清算后与「已交付字节数」不再相等（洞占位） | P3 设计 | 下游（framing/GUI）必须使用 offset 而非字节数对齐流内位置 |
@@ -79,8 +80,7 @@ on_idle_timeout()       → 同 RST 清算（离线 EOF / live 超时共用）�
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `gap_timeout` | 5 s | live 模式洞放弃等待；离线在 EOF 统一清算 |
-| `pending_limit_bytes` | 4 MiB | 单方向乱序缓冲上限 |
-| `mode` | Strict | ResyncFast 为 P4 framing 阶段的可选快速重同步形态 |
-| flow `idle_timeout` | 300 s | 流级空闲关闭（FlowEngine） |
-| `max_flows` | 100 000 | FlowTable 容量（超限拒绝新流） |
+| `reassembly_gap_timeout_ms` | 5000 | 实时按方向等待补洞，离线在流关闭或 EOF 时清算 |
+| `reassembly_pending_limit_bytes` | 4194304 | 单方向乱序缓冲上限，溢出后终态为 `Overflowed` |
+| `flow_idle_timeout_ms` | 300000 | 离线按 TCP 包时间戳、实时按单调时钟判断空闲 |
+| `max_flows` | 100000 | 流表已满时先清理超时流，仍满则驱逐最久未活动的流并报告 `flow_evicted` |

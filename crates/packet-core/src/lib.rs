@@ -6,9 +6,7 @@
 //! 编排成统一引擎。CLI 与 GUI 共用本 crate，**UI 不含任何协议知识**
 //! （docs/architecture.md §3、§9）。
 //!
-//! 状态：Phase 1 交付 Session（数据容器）、事件、引擎骨架（离线源收集）、
-//! 配置与日志初始化；decode 之后的完整 pipeline 在 Phase 2 起逐段接入，
-//! 实时抓包通道（三线程 + bounded channel）在 Phase 5 接入。
+//! 离线与实时路径共用分析引擎。实时采集在生产者线程写盘，消费者负责分析。
 
 pub mod config;
 pub mod engine;

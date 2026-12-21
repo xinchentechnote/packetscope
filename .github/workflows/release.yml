@@ -52,33 +52,29 @@ jobs:
         shell: bash
         run: |
           if [ "${{ matrix.no_default_features }}" = "true" ]; then
-            cargo build --release -p packet-cli --no-default-features --target ${{ matrix.target }}
+            cargo build --locked --release -p packet-cli --no-default-features --target ${{ matrix.target }}
           else
-            cargo build --release -p packet-cli --target ${{ matrix.target }}
+            cargo build --locked --release -p packet-cli --target ${{ matrix.target }}
           fi
 
       - name: Build (cross x86_64-apple-darwin)
         if: matrix.extra_target
         shell: bash
-        run: cargo build --release -p packet-cli --target ${{ matrix.extra_target }}
+        run: cargo build --locked --release -p packet-cli --target ${{ matrix.extra_target }}
 
-      - name: Package
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Package and verify extracted artifacts
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME#v}"
           for T in ${{ matrix.target }} ${{ matrix.extra_target }}; do
-            [ -z "$T" ] && continue
-            DIR="packetscope-${GITHUB_REF_NAME}-$T"
-            mkdir -p "$DIR/protocols"
-            BIN="target/release/packetscope"
-            [ -f "target/$T/release/packetscope" ] && BIN="target/$T/release/packetscope"
-            [ -f "target/$T/release/packetscope.exe" ] && BIN="target/$T/release/packetscope.exe"
-            cp "$BIN" "$DIR/packetscope"
-            [ -f "target/$T/release/packetscope.exe" ] && cp "target/$T/release/packetscope.exe" "$DIR/packetscope.exe"
-            cp README.md LICENSE CHANGELOG.md "$DIR/"
-            cp -r protocols "$DIR/protocols"
-            tar czf "$DIR.tar.gz" "$DIR"
-            sha256sum "$DIR.tar.gz" > "$DIR.tar.gz.sha256"
+            BIN="target/$T/release/packetscope"
+            if [ -f "$BIN.exe" ]; then BIN="$BIN.exe"; fi
+            OPTIONS=()
+            if [ "$T" != "${{ matrix.target }}" ]; then OPTIONS+=(--cross); fi
+            python scripts/package.py "$BIN" "packetscope-${GITHUB_REF_NAME}-$T" "${OPTIONS[@]}"
           done
 
       - uses: actions/upload-artifact@v4

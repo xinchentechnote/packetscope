@@ -42,7 +42,7 @@
   **端到端闭环：跨 segment 拆分的消息经重组+framing+DSL 解析完整还原**；
   fuzz targets ×4（dsl_parse / field_program / decode / offline_reader）；
   interpreter 基线 808ns/消息（29B）
-- ✅ **P5.1 离线验收通过，P5.2–P5.3 待启动** —— 进入 P6 前优先处理数据正确性、实时可靠性与资源控制。见[从需求到实现的优化计划](optimization-plan.md)，包含开发顺序、回归用例与放行条件。
+- ✅ **P5.1 离线分析、P5.2 实时可靠性本地验收通过**。下一阶段为 P5.3 字段来源追溯、流式输出和内存上限，见[从需求到实现的优化计划](optimization-plan.md)。
 - ⬜ P6 协议分析平台、P7 GUI 待启动
 
 ## 阶段详情
@@ -111,7 +111,21 @@ cargo test --locked -p packet-integration --test p3_tcp_streams
 | C09–C12 协议 | 传输层双向匹配、插件预检、按声明顺序校验字段路径，拒绝递归结构 | [PSL 校验](../crates/packet-dsl/tests/parser_acceptance.rs)、[解释器测试](../crates/packet-parser/src/analyzer.rs) |
 | C13 文件 | `analyze -o` 支持文本与 JSON Lines，`--summary` 单独写入 JSON。保护输入和协议文件 | [命令实现](../crates/packet-cli/src/commands.rs) |
 
-本地工作区默认配置通过 260 项测试，关闭默认 feature 通过 258 项。两套配置均通过 Clippy，格式及差异检查通过。P5.2 仍需完成实时采集、写盘、配置和发布验收，详见[优化计划](optimization-plan.md) T06–T09。
+本地提交 `232bb0e`。默认配置通过 260 项测试，关闭默认 feature 通过 258 项。两套配置均通过 Clippy，格式及差异检查通过。
+
+### P5.2 实时可靠性与发布包本地验收 ✅（2026-12-21）
+
+| 任务 | 验收结果 | 可复查的实现和测试 |
+| --- | --- | --- |
+| T06 · L01 | 采集源序号与会话 ID 分离。强制丢一个包后，新连接仍能解析。正常停止时交付数等于处理数加队列丢包数 | [实时管线及拥塞测试](../crates/packet-core/src/live.rs) |
+| T07 · L02–L03 | 数量、时长和 Ctrl-C 均可停止，退出时排空队列。读取、写入和刷新错误传至调用方。截断包回读保留原长和捕获长度 | [实时集成测试](../crates/packet-core/tests/live_pipeline.rs)、[pcap 写入器](../crates/packet-storage/src/pcap_writer.rs) |
+| T08 · L04–L06 | 离线与实时共用收尾逻辑。重复收尾不重复发消息，重置后 ID 从 1 开始。验证空闲清理、容量驱逐、单方向溢出和缺口超时 | [分析引擎](../crates/packet-core/src/engine.rs)、[流引擎](../crates/packet-flow/src/engine.rs) |
+| T09 · L07 | 协议列表与按名加载共用递归搜索。两个 ARM64 归档解压后均可从空目录列出 CHAT 和 GLSE_MD，校验全部示例协议并解出 Heartbeat | [协议发现](../crates/packet-cli/src/protocols.rs)、[打包自检](../scripts/package.py) |
+
+- macOS ARM64 工作区默认配置通过 272 项测试，关闭默认 feature 通过 270 项。两种配置均通过 Clippy，C01–C13 全部通过。Linux ARM64 容器内通过核心、CLI、流和重组模块共 87 项测试。
+- 两次 50,000 包压力测试中，开启调试断言时处理 21,010 包、队列丢弃 28,990 包，关闭断言时分别为 16,197 和 33,803。两次均无已处理却无法查询的包。具体分配受线程调度影响。
+- [回环实抓](../scripts/check-live.py)使用 release 二进制和本机 IPv6 UDP。macOS 的 `lo0` 与断开外部网络的 Debian ARM64 容器的 `lo` 均交付、处理、回读各 10 包，队列丢包为 0。空闲超时和 Ctrl-C 均正常退出，回读各 0 包。另测 macOS IPv4 回环时，10 包均报告头校验异常并返回 2。
+- Windows x86_64 MSVC 仅完成 CLI 和内核关闭默认 feature 的交叉编译检查，包含测试代码。未在 Windows 本机运行，未触发远端 CI 或发布。
 
 ### P6 协议分析平台 ⬜
 

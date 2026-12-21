@@ -1,189 +1,461 @@
-//! 实时抓包编排（P5）：capture 线程 + analysis 线程 + bounded channel。
-//!
-//! 线程模型（docs/architecture.md §9.1 的 P5 落地形态）：
-//! - **capture 线程**：`CaptureSource::next_packet` 循环 → bounded channel
-//!   `try_send`（满 = 丢帧计数，背压不阻塞采集）；落盘在同线程（顺序小 IO
-//!   不阻塞主路径，拿到的是原始字节，零转换）；
-//! - **analysis 线程**：消费 channel → `ingest_packet`（decode → flow →
-//!   framer → Session）；处理循环内每秒更新原子进度计数器；
-//! - **主线程**（CLI）：等待 stop（Ctrl-C）→ join analysis 取回 Session。
-//!
-//! 与架构差异记录：架构画了三线程（capture/analysis/sink），P5 落地两线程
-//! —— 落盘内嵌 capture 线程避免第三个线程的关闭顺序复杂度（ADR-1）；
-//! GUI 多消费者事件通道（SessionEvent）在 P7 引入。
-//!
-//! 退出顺序：stop → capture 源返回 None → capture 线程发 `Done(统计)` 并
-//! 关闭 channel → analysis drain 到 Done 退出 → join 取回引擎。
-
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+//! 实时采集先落盘，再尝试入队。发送端关闭后分析线程排空，两个线程均由 LiveRun 回收。
+use packet_capture::{CapturePoll, CaptureSource, CaptureStats};
+use packet_model::CapturedPacket;
+use packet_storage::PcapWriter;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use packet_capture::{CaptureSource, CaptureStats};
+use crate::{AnalysisEngine, CoreError};
 
-use crate::engine::AnalysisEngine;
-use crate::error::CoreError;
-
-/// 采集通道容量（背压阈值：满即丢帧计数，不阻塞采集）。
-const CHANNEL_CAPACITY: usize = 8192;
-
-/// 实时进度快照（原子计数器，主线程每秒读取）。
-#[derive(Debug, Default)]
-pub struct LiveCounters {
-    /// analysis 已处理报文数。
-    pub processed: AtomicU64,
-    /// 队列满导致的丢帧数。
-    pub queue_dropped: AtomicU64,
-    /// 消息数（若已设协议）。
-    pub messages: AtomicU64,
-    /// 流数（已关闭）。
-    pub flows_closed: AtomicU64,
+#[derive(Debug, Clone, Copy)]
+pub struct LiveOptions {
+    pub queue_capacity: usize,
+    pub max_packets: Option<u64>,
+    pub duration: Option<Duration>,
 }
 
-/// 实时运行句柄。
-pub struct LiveRun {
-    handle: Option<JoinHandle<Result<AnalysisEngine, CoreError>>>,
-    stop: Arc<AtomicBool>,
-    /// 进度计数器（主线程读取）。
-    counters: Arc<LiveCounters>,
-}
-
-impl LiveRun {
-    /// 请求停止（Ctrl-C 设置同一 flag）。
-    pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-
-    /// 进度计数器（主线程周期打印）。
-    pub fn counters(&self) -> &LiveCounters {
-        &self.counters
-    }
-
-    /// 等待 analysis 结束，取回引擎（Session 含全部数据与流）。
-    pub fn join(mut self) -> Result<AnalysisEngine, CoreError> {
-        if let Some(h) = self.handle.take() {
-            h.join()
-                .unwrap_or_else(|_| Err(CoreError::Config("analysis 线程 panic".into())))
-        } else {
-            Err(CoreError::Config("LiveRun 已被 join 过".into()))
+impl Default for LiveOptions {
+    fn default() -> Self {
+        Self {
+            queue_capacity: 8192,
+            max_packets: None,
+            duration: None,
         }
     }
 }
 
-/// 采集通道载荷。
-enum ChannelItem {
-    Packet(Box<packet_model::CapturedPacket>),
-    /// capture 结束（`stop` 或源错误）时的最终统计。
-    Done(Box<CaptureStats>),
+#[derive(Debug, Default)]
+pub struct LiveCounters {
+    pub delivered: AtomicU64,
+    pub processed: AtomicU64,
+    pub queue_dropped: AtomicU64,
+    pub messages: AtomicU64,
+    pub flows_closed: AtomicU64,
 }
 
-/// 启动实时编排：spawn capture 线程，spawn analysis 线程，返回句柄。
-///
-/// `source` 由调用方构造（LiveCaptureSource / Mock）；`sink_path` 非
-/// `None` 时 capture 线程写经典 pcap。
-pub fn run_live(
-    mut source: Box<dyn CaptureSource>,
-    mut engine: AnalysisEngine,
+#[derive(Debug, Clone, Copy)]
+pub struct LiveReport {
+    pub delivered: u64,
+    pub processed: u64,
+    pub queue_dropped: u64,
+    pub stats: Option<CaptureStats>,
+}
+
+impl LiveReport {
+    pub fn has_loss(&self) -> bool {
+        self.queue_dropped != 0
+            || self
+                .stats
+                .is_some_and(|s| s.dropped != 0 || s.dropped_by_interface != 0)
+    }
+}
+
+pub struct LiveRun {
+    capture: JoinHandle<Result<Option<CaptureStats>, CoreError>>,
+    analysis: JoinHandle<Result<AnalysisEngine, CoreError>>,
     stop: Arc<AtomicBool>,
-    sink_path: Option<&std::path::Path>,
-) -> Result<LiveRun, CoreError> {
-    let link_type = source.link_type();
-    let sink_writer = sink_path
-        .map(|p| packet_storage::PcapWriter::create(p, link_type))
-        .transpose()
-        .map_err(|e| CoreError::Config(e.to_string()))?;
+    counters: Arc<LiveCounters>,
+}
 
-    let (tx, rx) = mpsc::sync_channel::<ChannelItem>(CHANNEL_CAPACITY);
-    let counters = Arc::new(LiveCounters::default());
-    let queue_dropped = Arc::new(AtomicU64::new(0));
-    let queue_dropped_capture = queue_dropped.clone();
+impl LiveRun {
+    pub fn stop(&self) {
+        self.stop.store(true, Relaxed);
+    }
+    pub fn counters(&self) -> &LiveCounters {
+        &self.counters
+    }
+    pub fn is_finished(&self) -> bool {
+        self.capture.is_finished() || self.analysis.is_finished()
+    }
 
-    // ── capture 线程 ────────────────────────────────────────────────
-    let stop_capture = stop.clone();
-    let _capture_handle = std::thread::Builder::new()
-        .name("packetscope-capture".into())
-        .spawn(move || {
-            let mut writer = sink_writer;
-            let final_stats;
-            loop {
-                if stop_capture.load(Ordering::Relaxed) {
-                    final_stats = source.stats().unwrap_or_default();
-                    break;
+    pub fn join(self) -> Result<AnalysisEngine, CoreError> {
+        self.join_with_report().map(|(engine, _)| engine)
+    }
+
+    pub fn join_with_report(self) -> Result<(AnalysisEngine, LiveReport), CoreError> {
+        let capture = self
+            .capture
+            .join()
+            .unwrap_or_else(|_| Err(CoreError::Live("采集线程 panic".into())));
+        let analysis = self
+            .analysis
+            .join()
+            .unwrap_or_else(|_| Err(CoreError::Live("分析线程 panic".into())));
+        let delivered = self.counters.delivered.load(Relaxed);
+        let processed = self.counters.processed.load(Relaxed);
+        let queue_dropped = self.counters.queue_dropped.load(Relaxed);
+        let (stats, mut engine) = match (capture, analysis) {
+            (Ok(stats), Ok(engine)) if processed + queue_dropped == delivered => (stats, engine),
+            (capture, analysis) => {
+                let mut causes = Vec::new();
+                if let Err(e) = capture {
+                    causes.push(e.to_string());
                 }
-                match source.next_packet() {
-                    Ok(Some(pkt)) => {
-                        if let Some(w) = writer.as_mut() {
-                            let _ = w.append(&pkt.timestamp, &pkt.data);
-                        }
-                        if tx.try_send(ChannelItem::Packet(Box::new(pkt))).is_err() {
-                            queue_dropped_capture.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    Ok(None) => {
-                        // stop 触发的 EOF
-                        final_stats = source.stats().unwrap_or_default();
-                        break;
-                    }
-                    Err(_) => {
-                        // 源错误：终止（CLI 报告；stop 仍可触发正常路径）
-                        final_stats = source.stats().unwrap_or_default();
-                        break;
-                    }
+                if let Err(e) = analysis {
+                    causes.push(e.to_string());
                 }
+                if causes.is_empty() {
+                    causes.push("采集和分析计数不一致".into());
+                }
+                let unprocessed = delivered.saturating_sub(processed + queue_dropped);
+                return Err(CoreError::Live(format!(
+                    "{} (delivered={delivered} processed={processed} qdrop={queue_dropped} unprocessed={unprocessed})",
+                    causes.join(" / ")
+                )));
             }
-            // 结束标记（最终统计）；通道满时丢弃——analysis 的 drain 循环
-            // 会在 stop 后再等一小段拿 Done
-            let _ = tx.send(ChannelItem::Done(Box::new(final_stats)));
-        })
-        .map_err(|e| CoreError::Config(format!("capture 线程创建失败: {e}")))?;
+        };
+        if let Some(stats) = stats {
+            engine.set_final_capture_stats(stats);
+        }
+        Ok((
+            engine,
+            LiveReport {
+                delivered,
+                processed,
+                queue_dropped,
+                stats,
+            },
+        ))
+    }
+}
 
-    // ── analysis 线程 ───────────────────────────────────────────────
-    let counters_analysis = counters.clone();
-    let stop_analysis = stop.clone();
-    let analysis_handle = std::thread::Builder::new()
+struct Arrival {
+    at: Duration,
+    packet: CapturedPacket,
+}
+
+/// 消费者出错或 panic 也必须通知仍在轮询的生产者。
+struct StopOnExit(Arc<AtomicBool>);
+impl Drop for StopOnExit {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
+pub fn run_live(
+    source: Box<dyn CaptureSource>,
+    engine: AnalysisEngine,
+    stop: Arc<AtomicBool>,
+    sink: Option<&std::path::Path>,
+) -> Result<LiveRun, CoreError> {
+    run_live_with_options(source, engine, stop, sink, LiveOptions::default())
+}
+
+pub fn run_live_with_options(
+    source: Box<dyn CaptureSource>,
+    engine: AnalysisEngine,
+    stop: Arc<AtomicBool>,
+    sink: Option<&std::path::Path>,
+    options: LiveOptions,
+) -> Result<LiveRun, CoreError> {
+    let writer = sink
+        .map(|path| {
+            std::fs::File::create(path)
+                .and_then(|f| PcapWriter::new(f, source.link_type(), source.snaplen()))
+                .map_err(|e| CoreError::Live(format!("创建 {} 失败: {e}", path.display())))
+        })
+        .transpose()?;
+    start(source, engine, stop, writer, options)
+}
+
+fn start<W: Write + Send + 'static>(
+    source: Box<dyn CaptureSource>,
+    engine: AnalysisEngine,
+    stop: Arc<AtomicBool>,
+    writer: Option<PcapWriter<W>>,
+    options: LiveOptions,
+) -> Result<LiveRun, CoreError> {
+    let (tx, rx) = mpsc::sync_channel(options.queue_capacity);
+    let counters = Arc::new(LiveCounters::default());
+    let clock = Instant::now();
+    let progress = counters.clone();
+    let stop_on_exit = StopOnExit(stop.clone());
+    let analysis = thread::Builder::new()
         .name("packetscope-analysis".into())
         .spawn(move || {
-            loop {
-                match rx.recv() {
-                    Ok(ChannelItem::Packet(pkt)) => {
-                        if let Err(e) = engine.ingest_packet(&pkt) {
-                            stop_analysis.store(true, Ordering::Relaxed);
-                            return Err(e);
-                        }
-                        counters_analysis
-                            .processed
-                            .store(engine.session().packet_count() as u64, Ordering::Relaxed);
-                        counters_analysis
-                            .messages
-                            .store(engine.session().message_count() as u64, Ordering::Relaxed);
-                        counters_analysis.flows_closed.store(
-                            engine.session().finished_flows().count() as u64,
-                            Ordering::Relaxed,
-                        );
-                    }
-                    Ok(ChannelItem::Done(stats)) => {
-                        engine.set_final_capture_stats(*stats);
-                        break;
-                    }
-                    Err(_) => break, // capture 线程退出且通道关闭
-                }
-            }
-            engine.finish()?;
-            let _ = queue_dropped;
-            Ok(engine)
+            let _guard = stop_on_exit;
+            consume(rx, engine, &progress, clock)
         })
-        .map_err(|e| CoreError::Config(format!("analysis 线程创建失败: {e}")))?;
-
+        .map_err(|e| CoreError::Live(format!("启动分析线程: {e}")))?;
+    let progress = counters.clone();
+    let cancelled = stop.clone();
+    let capture = match thread::Builder::new()
+        .name("packetscope-capture".into())
+        .spawn(move || produce(source, tx, writer, &cancelled, &progress, options, clock))
+    {
+        Ok(handle) => handle,
+        Err(e) => {
+            let _ = analysis.join();
+            return Err(CoreError::Live(format!("启动采集线程: {e}")));
+        }
+    };
     Ok(LiveRun {
-        handle: Some(analysis_handle),
+        capture,
+        analysis,
         stop,
         counters,
     })
 }
 
-impl LiveCounters {
-    /// 读取队列丢帧数。
-    pub fn queue_dropped(&self, shared: &Arc<AtomicU64>) -> u64 {
-        shared.load(Ordering::Relaxed)
+fn produce<W: Write>(
+    mut source: Box<dyn CaptureSource>,
+    tx: mpsc::SyncSender<Arrival>,
+    mut writer: Option<PcapWriter<W>>,
+    stop: &AtomicBool,
+    counters: &LiveCounters,
+    options: LiveOptions,
+    clock: Instant,
+) -> Result<Option<CaptureStats>, CoreError> {
+    let mut errors = Vec::new();
+    while !stop.load(Relaxed)
+        && options
+            .max_packets
+            .is_none_or(|max| counters.delivered.load(Relaxed) < max)
+        && options.duration.is_none_or(|limit| clock.elapsed() < limit)
+    {
+        let packet = match source.poll_packet() {
+            Ok(CapturePoll::Packet(pkt)) => pkt,
+            Ok(CapturePoll::Idle) => continue,
+            Ok(CapturePoll::End) => break,
+            Err(e) => {
+                errors.push(e.to_string());
+                break;
+            }
+        };
+        let at = clock.elapsed();
+        counters.delivered.fetch_add(1, Relaxed);
+        if let Some(w) = writer.as_mut()
+            && let Err(e) = w.append_packet(&packet)
+        {
+            errors.push(format!("写入 pcap: {e}"));
+            break;
+        }
+        match tx.try_send(Arrival { at, packet }) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                counters.queue_dropped.fetch_add(1, Relaxed);
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                errors.push("分析队列已断开".into());
+                break;
+            }
+        }
+    }
+    drop(tx);
+    let stats = source.final_stats().ok();
+    if let Some(mut w) = writer
+        && let Err(e) = w.flush()
+    {
+        errors.push(format!("刷新 pcap: {e}"));
+    }
+    if errors.is_empty() {
+        Ok(stats)
+    } else {
+        Err(CoreError::Live(errors.join(" / ")))
+    }
+}
+
+fn consume(
+    rx: mpsc::Receiver<Arrival>,
+    mut engine: AnalysisEngine,
+    counters: &LiveCounters,
+    clock: Instant,
+) -> Result<AnalysisEngine, CoreError> {
+    let update = |engine: &AnalysisEngine| {
+        counters
+            .messages
+            .store(engine.session().message_count() as u64, Relaxed);
+        counters
+            .flows_closed
+            .store(engine.session().flow_count() as u64, Relaxed);
+    };
+    loop {
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(arrival) => {
+                engine.ingest_at(&arrival.packet, Some(arrival.at))?;
+                counters.processed.fetch_add(1, Relaxed);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => engine.advance_live_time(clock.elapsed())?,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        update(&engine);
+    }
+    engine.finish()?;
+    update(&engine);
+    Ok(engine)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use packet_capture::{CaptureError, MockSource};
+    use packet_model::{LinkType, MessageId, PacketId, Timestamp};
+    use std::collections::VecDeque;
+    use std::io;
+
+    fn packet(id: u64, data: Vec<u8>) -> CapturedPacket {
+        CapturedPacket {
+            id: PacketId(id),
+            timestamp: Timestamp::from_unix_micros(id),
+            interface_id: 0,
+            link_type: LinkType::Ethernet,
+            captured_len: data.len() as u32,
+            original_len: data.len() as u32,
+            data: data.into(),
+        }
+    }
+
+    struct Gated {
+        packets: VecDeque<CapturedPacket>,
+        full: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+
+    impl CaptureSource for Gated {
+        fn next_packet(&mut self) -> Result<Option<CapturedPacket>, CaptureError> {
+            if self.packets.len() == 1 {
+                self.full.send(()).unwrap();
+                self.resume.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            Ok(self.packets.pop_front())
+        }
+        fn link_type(&self) -> LinkType {
+            LinkType::Ethernet
+        }
+        fn stats(&self) -> Result<CaptureStats, CaptureError> {
+            Err(CaptureError::Libpcap("unsupported".into()))
+        }
+    }
+
+    #[test]
+    fn full_queue_drops_exactly_one_then_next_connection_decodes() {
+        let (full, wait) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let src = Gated {
+            packets: VecDeque::from([
+                packet(1, vec![1]),
+                packet(2, vec![2]),
+                packet(3, packet_fixtures::streams::chat().pop().unwrap().1),
+            ]),
+            full,
+            resume: gate,
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        let progress = Arc::new(LiveCounters::default());
+        let counters = progress.clone();
+        let start = Instant::now();
+        let worker = thread::spawn(move || {
+            let mut output = Vec::new();
+            let writer = PcapWriter::new(&mut output, LinkType::Ethernet, 256).unwrap();
+            let stats = produce(
+                Box::new(src),
+                tx,
+                Some(writer),
+                &AtomicBool::new(false),
+                &counters,
+                LiveOptions::default(),
+                start,
+            )
+            .unwrap();
+            assert!(stats.is_none());
+            output
+        });
+        wait.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(progress.queue_dropped.load(Relaxed), 1);
+        let mut engine = AnalysisEngine::new_default();
+        engine
+            .load_protocol(include_str!("../../../protocols/examples/chat.psl"), "test")
+            .unwrap();
+        // 生产者在第二个包入队失败后暂停。取走第一个包才允许投递第三个。
+        let first = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        engine.ingest_at(&first.packet, Some(first.at)).unwrap();
+        progress.processed.fetch_add(1, Relaxed);
+        resume.send(()).unwrap();
+        let mut engine = consume(rx, engine, &progress, start).unwrap();
+        engine.parse_message_detail(MessageId(1)).unwrap();
+        let bytes = worker.join().unwrap();
+        let mut file = packet_capture::PcapFileSource::new(bytes.as_slice()).unwrap();
+        assert_eq!(file.snaplen(), 256);
+        for i in 1..=3 {
+            assert_eq!(file.next_packet().unwrap().unwrap().id, PacketId(i));
+        }
+        assert!(file.next_packet().unwrap().is_none());
+        assert_eq!(progress.delivered.load(Relaxed), 3);
+        assert_eq!(progress.processed.load(Relaxed), 2);
+        let session = engine.session();
+        assert_eq!(session.source_packet_id(PacketId(2)), Some(PacketId(3)));
+        assert!(session.decoded(PacketId(2)).is_some());
+        assert_eq!(
+            session.message(MessageId(1)).unwrap().source_packets.first,
+            PacketId(2)
+        );
+        assert_eq!(
+            session.message(MessageId(1)).unwrap().status,
+            packet_model::ParseStatus::Ok
+        );
+    }
+
+    struct BrokenSink {
+        fail_write: bool,
+    }
+    impl Write for BrokenSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail_write {
+                Err(io::Error::other("disk full"))
+            } else {
+                Ok(buf.len().min(3))
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush failed"))
+        }
+    }
+
+    #[test]
+    fn sink_errors_survive_shutdown() {
+        for (fail_write, reason) in [(true, "disk full"), (false, "flush failed")] {
+            let mut source = MockSource::new(LinkType::Ethernet);
+            source.push(packet(1, vec![0; 262144]));
+            let writer =
+                PcapWriter::new(BrokenSink { fail_write }, LinkType::Ethernet, 262144).unwrap();
+            let run = start(
+                Box::new(source),
+                AnalysisEngine::new_default(),
+                Arc::new(AtomicBool::new(false)),
+                Some(writer),
+                LiveOptions::default(),
+            )
+            .unwrap();
+            let err = run.join().err().unwrap().to_string();
+            assert!(err.contains(reason), "{err}");
+            assert!(err.contains(if fail_write {
+                "unprocessed=1"
+            } else {
+                "unprocessed=0"
+            }));
+        }
+    }
+
+    #[test]
+    fn disconnected_queue_is_not_congestion() {
+        let mut source = MockSource::new(LinkType::Ethernet);
+        source.push(packet(1, vec![0]));
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        let counters = LiveCounters::default();
+        let result = produce::<Vec<u8>>(
+            Box::new(source),
+            tx,
+            None,
+            &AtomicBool::new(false),
+            &counters,
+            LiveOptions::default(),
+            Instant::now(),
+        );
+        assert!(result.unwrap_err().to_string().contains("断开"));
+        assert_eq!(counters.queue_dropped.load(Relaxed), 0);
     }
 }
