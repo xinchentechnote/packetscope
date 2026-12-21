@@ -293,6 +293,8 @@ fn consume(
         update(&engine);
     }
     engine.finish()?;
+    // 末尾清算也可能产出消息。返回引擎前关闭通道，让输出线程排空退出。
+    engine.set_message_sender(None);
     update(&engine);
     Ok(engine)
 }

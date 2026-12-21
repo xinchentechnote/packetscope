@@ -95,6 +95,26 @@ cargo run -p packet-cli -- --help
 
 ### 实时采集和配置
 
+在 macOS 回环接口抓取沪市模拟流量时，可在同一次采集中查看实时字段、保存解析结果和保留原始报文。在工程根目录运行以下命令，等显示抓包启动信息后再运行使用固定端口 9002 的 gt-auto 沪市用例。按 Ctrl-C 停止。
+
+```bash
+target/release/packetscope capture \
+  -i lo0 -f "tcp port 9002" \
+  --psl ./protocols/exchanges/sse_bin.psl \
+  --format text --show-fields \
+  --jsonl messages.jsonl -o sse.pcap
+```
+
+| 参数 | 输出行为 |
+| --- | --- |
+| `--psl` | 与 `-p`、`--protocol` 等价，接受 PSL 路径或协议名。下面三个消息输出选项均需指定协议 |
+| `--format text` | 每条消息显示时间、协议版本、方向、类型、长度、状态和来源包范围。改用 `--format json` 则向 stdout 逐行输出完整 JSON |
+| `--show-fields` | 在文本摘要下展开字段树，`@16+4` 表示从帧起点偏移 16 字节、长度为 4 字节。单独使用时默认启用文本输出 |
+| `--jsonl FILE` | 每解析出一条业务消息立即写入一行 JSON，包括完整字段树或失败原因。可以独立使用，也可以和终端显示同时使用 |
+| `-o FILE` | 保存原始网络包，供以后重放。一个业务消息可能跨多个 TCP 包，一个包也可能包含多条消息 |
+
+仅指定协议时仍只显示运行统计。统计和诊断写入 stderr。JSONL 文件可在采集过程中用 `tail -f messages.jsonl` 查看，格式与离线 `analyze -p ... --format json` 一致。PCAP 与 JSONL 都会覆盖同名文件，请使用不同路径。实时输出独立于历史窗口，`--history-limit 0` 也可以逐条写出。
+
 `capture` 按 BPF 过滤后采集源交付的包数执行 `--max-packets`。正常停止时应满足 `delivered = processed + qdrop`。文件在入队前写入，成功刷新后可回读 `delivered` 包。队列满时跳过当前包的实时分析，已保存的包仍可离线分析。`kernel_drop`、`interface_drop` 单独报告，无法获取设备统计时显示 `unknown`。
 
 `capture --history-limit N` 分别保留最近 N 个报文、N 条消息和 N 条已关闭流，默认各 1024 条。设为 0 时只保留累计结果和运行所需状态。历史窗口淘汰与队列丢包分别报告，淘汰不影响 pcap 落盘，也不会清除已计入汇总的错误。长期留存请使用 `-o`。
@@ -150,7 +170,7 @@ python3 scripts/package.py target/release/packetscope packetscope-local --out ta
 ./scripts/run-exchanges.command
 ```
 
-每个市场抓包结束后，终端会逐条显示 PSL 解码结果，包括收发方向、消息类型、来源包、业务字段和校验状态。相同内容保存在该市场输出目录的 `messages.txt` 中。追加 `--market sse` 或 `--market szse` 可单独运行一个市场。gt-auto 放在其他位置时用 `--gt-auto <源码目录>` 指定。
+终端在抓包期间逐条显示 PSL 解码结果。脚本确认 `messages.jsonl` 已收到预期消息后停止采集，再用 PCAP 回放核对并生成 `messages.txt`。追加 `--market sse` 或 `--market szse` 可单独运行一个市场。gt-auto 放在其他位置时用 `--gt-auto <源码目录>` 指定。
 
 ### Workspace 结构
 

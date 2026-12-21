@@ -75,10 +75,12 @@ def capture(binary, gt, directory, schema, port, case_path):
     path = directory / "wire.pcap"
     print(f"[{directory.name}] 启动抓包，接口 {INTERFACE}，地址 [::1]:{port}")
     bpf = f"tcp and src host ::1 and dst host ::1 and port {port}"
-    args = [binary, "capture", "-i", INTERFACE, "-f", bpf, "-p", schema,
+    messages = directory / "messages.jsonl"
+    args = [binary, "capture", "-i", INTERFACE, "-f", bpf, "--psl", schema,
+            "--format", "text", "--show-fields", "--jsonl", messages,
             "-o", path, "--duration", "30"]
     with (directory / "capture.log").open("w") as log, subprocess.Popen(
-            args, stdout=log, stderr=subprocess.STDOUT) as proc:
+            args, stderr=log) as proc:
         try:
             deadline = time.monotonic() + 5
             # PacketScope opens libpcap and installs the BPF before creating the pcap.
@@ -96,7 +98,14 @@ def capture(binary, gt, directory, schema, port, case_path):
                                    stderr=subprocess.STDOUT, check=True, timeout=22)
                 except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
                     raise RuntimeError(f"gt-auto 执行失败，请查看 {sender.name}") from error
-            time.sleep(0.5)  # allow libpcap to deliver the final TCP packets
+            # Verify delivery before SIGINT. Waiting for process exit would hide buffering.
+            deadline = time.monotonic() + 5
+            while proc.poll() is None and time.monotonic() < deadline:
+                if messages.read_bytes().count(b"\n") >= len(LAYOUT[directory.name]):
+                    break
+                time.sleep(0.02)
+            else:
+                raise RuntimeError(f"停止前未收到全部实时消息，请查看 {log.name}")
         finally:
             if proc.poll() is None:
                 proc.send_signal(signal.SIGINT)
@@ -109,9 +118,9 @@ def capture(binary, gt, directory, schema, port, case_path):
     # Exit 2 means the capture is available with diagnostics. Show them before failing.
     if proc.returncode not in (0, 2):
         raise RuntimeError(f"抓包异常结束，请查看 {log.name}")
-    print(f"[{directory.name}] 抓包结束，开始解析和校验 {path}")
-    messages = directory / "messages.jsonl"
-    with messages.open("wb") as output:
+    print(f"[{directory.name}] 抓包结束，回放 {path} 核对实时结果")
+    replay = directory / "replay.jsonl"
+    with replay.open("wb") as output:
         analysis = subprocess.run(
             [binary, "analyze", "-i", path, "-p", schema, "--format", "json",
              "--summary", directory / "summary.json"], stdout=output, timeout=10)
@@ -120,7 +129,8 @@ def capture(binary, gt, directory, schema, port, case_path):
     rows = [json.loads(line) for line in messages.read_text(encoding="utf-8").splitlines()]
     text = format_messages(rows, schema.name)
     (directory / "messages.txt").write_text(text, encoding="utf-8")
-    print(text, end="", flush=True)
+    if messages.read_bytes() != replay.read_bytes():
+        raise RuntimeError(f"实时解析和离线回放不一致，请比较 {messages} 和 {replay}")
     if proc.returncode or analysis.returncode:
         raise RuntimeError(f"抓包或解析存在异常，请查看 {log.name} 和 {directory / 'summary.json'}")
     return rows

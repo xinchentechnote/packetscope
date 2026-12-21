@@ -56,9 +56,21 @@ pub struct CaptureArgs {
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
-    /// 协议 Schema 名（用于实时解析）
-    #[arg(short, long)]
+    /// 实时解析使用的 PSL 文件路径或协议名
+    #[arg(short, long, visible_alias = "psl")]
     pub protocol: Option<String>,
+
+    /// 逐条输出到 stdout（默认只在 stderr 显示统计）
+    #[arg(long, value_enum, requires = "protocol")]
+    pub format: Option<CaptureFormat>,
+
+    /// 展开文本消息的字段树，省略 --format 时启用 text
+    #[arg(long, requires = "protocol")]
+    pub show_fields: bool,
+
+    /// 实时写出完整协议消息，每行一个 JSON 对象（覆盖目标文件）
+    #[arg(long, requires = "protocol", value_name = "FILE")]
+    pub jsonl: Option<PathBuf>,
 
     /// BPF 过滤后采集源交付的最大包数，含排队时丢弃的包
     #[arg(long)]
@@ -79,6 +91,12 @@ pub struct CaptureArgs {
     /// 每包最大捕获字节数（snaplen）
     #[arg(long)]
     pub snaplen: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CaptureFormat {
+    Text,
+    Json,
 }
 
 #[derive(Debug, Args)]
@@ -234,6 +252,48 @@ mod tests {
                 assert!(a.output.is_none());
             }
             other => unreachable!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn capture_message_output_requires_a_protocol() {
+        let cli = Cli::try_parse_from([
+            "packetscope",
+            "capture",
+            "-i",
+            "lo0",
+            "-f",
+            "tcp port 9002",
+            "--psl",
+            "./protocols/exchanges/sse_bin.psl",
+            "--format",
+            "text",
+            "--show-fields",
+            "--jsonl",
+            "messages.jsonl",
+            "-o",
+            "sse.pcap",
+        ])
+        .unwrap();
+        let Command::Capture(args) = cli.command else {
+            unreachable!()
+        };
+        assert_eq!(
+            args.protocol.as_deref(),
+            Some("./protocols/exchanges/sse_bin.psl")
+        );
+        assert_eq!(args.format, Some(CaptureFormat::Text));
+        assert!(args.show_fields);
+        assert_eq!(args.jsonl, Some(PathBuf::from("messages.jsonl")));
+        assert_eq!(args.output, Some(PathBuf::from("sse.pcap")));
+        for flag in [
+            vec!["--format", "json"],
+            vec!["--jsonl", "out"],
+            vec!["--show-fields"],
+        ] {
+            assert!(
+                Cli::try_parse_from(["packetscope", "capture"].into_iter().chain(flag)).is_err()
+            );
         }
     }
 

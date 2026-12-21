@@ -5,6 +5,8 @@
 mod args;
 mod commands;
 mod format;
+#[cfg(feature = "libpcap")]
+mod live_output;
 mod protocols;
 
 use std::process::ExitCode;

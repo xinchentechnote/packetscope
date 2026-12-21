@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::mpsc::SyncSender;
 
 use packet_decode::TransportLayer;
 
@@ -14,7 +15,7 @@ use packet_capture::CaptureSource;
 use packet_flow::{FlowEngine, FlowEvent};
 use packet_framing::{GapSpan, MessageFramer, ResyncAction};
 use packet_model::BufferUsage;
-use packet_model::{Direction, FlowId, IpEndpoint, MessageId};
+use packet_model::{DecodedMessage, Direction, FlowId, IpEndpoint, MessageId};
 
 use packet_parser::{ProtocolAnalyzer, ProtocolRegistry};
 use smol_str::SmolStr;
@@ -50,6 +51,7 @@ pub struct AnalysisEngine {
     config: Config,
     registry: ProtocolRegistry,
     observer: Option<Observer>,
+    message_tx: Option<SyncSender<Arc<DecodedMessage>>>,
     session: Session,
     flow_engine: FlowEngine,
     /// 每 (flow, 方向) 一个 Framer（协议切换时重建）。
@@ -78,6 +80,7 @@ impl AnalysisEngine {
             config,
             registry,
             observer: None,
+            message_tx: None,
             session: Session::new(),
             framers: BTreeMap::new(),
             framing: Default::default(),
@@ -150,6 +153,12 @@ impl AnalysisEngine {
         self.observer = Some(Box::new(observer));
     }
 
+    /// 逐条交付已解析的消息，独立于历史窗口（包括窗口为零时）。
+    /// 接收端应并发消费。队列满时分析线程会等待，接收端断开则终止分析。
+    pub fn set_message_sender(&mut self, sender: Option<SyncSender<Arc<DecodedMessage>>>) {
+        self.message_tx = sender;
+    }
+
     fn notify(&mut self, event: SessionEvent) {
         if let Some(observer) = self.observer.as_mut() {
             observer(&self.session, event);
@@ -202,7 +211,7 @@ impl AnalysisEngine {
         analyzer: &dyn ProtocolAnalyzer,
         stream: Option<(FlowId, Direction)>,
         msg: packet_framing::FramedMessage,
-    ) {
+    ) -> Result<(), CoreError> {
         let summary = analyzer.dispatch_summary(&msg);
         let id = MessageId(self.session.message_count() as u64 + 1);
         let (type_name, message_type) = (summary.type_name.clone(), summary.message_type);
@@ -225,11 +234,17 @@ impl AnalysisEngine {
             summary: summary.info,
             detail: packet_model::MessageDetail::NotParsed,
         };
-        if self.session.retention != Retention::Full {
+        if self.message_tx.is_some() || self.session.retention != Retention::Full {
             Self::parse_detail(analyzer, &mut decoded);
         }
-        self.session.push_message(Arc::new(decoded));
+        let decoded = Arc::new(decoded);
+        if let Some(tx) = &self.message_tx {
+            tx.send(decoded.clone())
+                .map_err(|_| CoreError::Live("消息输出队列已断开".into()))?;
+        }
+        self.session.push_message(decoded);
         self.notify(SessionEvent::MessageDecoded { id });
+        Ok(())
     }
 
     /// 按需解析消息详情（`decode` / GUI 选中时调用），结果缓存回 Session。
@@ -428,7 +443,7 @@ impl AnalysisEngine {
                     }
                     for mut m in messages {
                         m.timestamp = Some(pkt.timestamp);
-                        self.push_decoded_message(analyzer.as_ref(), None, m);
+                        self.push_decoded_message(analyzer.as_ref(), None, m)?;
                     }
                 }
             }
@@ -562,7 +577,11 @@ impl AnalysisEngine {
                         ));
                     }
                     for m in messages {
-                        self.push_decoded_message(analyzer.as_ref(), Some((flow_id, direction)), m);
+                        self.push_decoded_message(
+                            analyzer.as_ref(),
+                            Some((flow_id, direction)),
+                            m,
+                        )?;
                     }
                 }
                 FlowEvent::Gap {

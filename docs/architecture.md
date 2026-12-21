@@ -570,13 +570,15 @@ flowchart LR
     C -->|是| D["分析线程 · 解码与重组"]
     C -->|否| E["跳过本包分析，qdrop 加一"]
     D --> F["Session · 连续分配 ID"]
+    D -->|可选，最多排队 256 条消息| H["CLI 输出线程 · stdout / JSONL"]
     D --> G["空闲时推进定时器"]
     G --> D
 ```
 
 - 采集线程每次轮询前检查停止信号、时长和数量上限。设备暂时无包返回 `Idle`。真正的读取错误终止生产。每包携带到达时的单调时间，分析线程在队列空闲时每 20 ms 检查缺口和连接超时。报文原始时间戳只用于展示和文件记录。
 - 队列默认容纳 8192 包。`Session::source_packet_id` 将连续会话 ID 映射回采集序号，对应成功保存的 pcap 记录号。队列断开属于执行错误。
-- 退出时采集方关闭发送端并刷新文件。分析方排空队列后调用与离线共用的 `AnalysisEngine::finish`，重复调用不会重复交付。主线程回收两端，汇总错误并核对 `delivered = processed + qdrop`。读取统计失败时设备计数显示未知。
+- 启用消息输出时，分析线程在历史窗口淘汰前把已解析的 `Arc<DecodedMessage>` 发送到独立的有界队列。CLI 输出线程按顺序写入并逐条刷新。长时间的慢输出会让分析线程等待，采集线程仍可保存 PCAP。采集队列满时应检查 `qdrop` 并用原始文件复核。输出失败会触发停止并返回 1。
+- 退出时采集方关闭发送端并刷新文件。分析方排空队列后调用与离线共用的 `AnalysisEngine::finish`，重复调用不会重复交付。清算完成后关闭消息发送端，主线程等待输出排空，汇总错误并核对 `delivered = processed + qdrop`。读取统计失败时设备计数显示未知。
 - 运行时配置由创建引擎和重置会话时的 `Config` 决定。重置清除计时器、流表、消息 ID、双向分帧器、UDP 缓存和诊断，保留协议注册表。切换协议重新分析前调用 `reset_session`。
 
 ### 9.2 数据流（离线全链路）
@@ -627,7 +629,7 @@ flowchart LR
 | 命令 | 关键参数 | 说明 |
 | --- | --- | --- |
 | `packetscope interfaces` | — | 网卡列表（名称/描述/地址），JSON 可输出 |
-| `packetscope capture` | `-i/--interface, -f/--filter(BPF), -o/--output, -p/--protocol, --max-packets, --duration, --buffer-size, --snaplen, --history-limit` | 实时采集和落盘。数量、时长和 Ctrl-C 取最早触发者。丢包或解析异常返回 2，执行失败返回 1 |
+| `packetscope capture` | `-i/--interface, -f/--filter(BPF), -o/--output, -p/--protocol/--psl, --format(text/json), --show-fields, --jsonl, --max-packets, --duration, --buffer-size, --snaplen, --history-limit` | 实时采集和落盘。数量、时长和 Ctrl-C 取最早触发者。丢包或解析异常返回 2，执行失败返回 1 |
 | `packetscope analyze` | `-i/--input, -p/--protocol, --format(text/json), -o/--output, --summary, --retain-all` | 离线分析。省略协议时按报文输出，选择协议时按消息输出。CSV、显示过滤和指定流分析尚未开放 |
 | `packetscope stream` | `--input, --flow-id, --direction, --format(raw/ascii/annotated/json)` | Follow TCP Stream：raw 双向字节+方向标注+缺失/重传注记 |
 | `packetscope decode` | `--input, --packet-id, --protocol, --format(text/json)` | 单包分层解码，协议消息使用 `analyze -p` |

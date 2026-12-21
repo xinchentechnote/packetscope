@@ -53,20 +53,19 @@ fn capture(_args: crate::args::CaptureArgs, _config: Config) -> Result<u8> {
 fn capture(args: crate::args::CaptureArgs, config: Config) -> Result<u8> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Instant;
 
     let iface = args.interface.clone().ok_or_else(|| {
         anyhow::anyhow!("必须指定网卡（-i en0 或 `packetscope interfaces` 查看）")
     })?;
 
     let sink = args.output.as_deref().map(output_target).transpose()?;
-    // 协议（可选）
+    let jsonl = args.jsonl.as_deref().map(output_target).transpose()?;
     let mut engine = packet_core::AnalysisEngine::new(config, Default::default());
     if let Some(protocol) = &args.protocol {
         let path = crate::protocols::locate(protocol, &engine.config().schema_paths)?;
-        if sink.as_ref() == Some(&path.canonicalize()?) {
-            bail!("不能用抓包文件覆盖协议文件");
-        }
+        let schema = path.canonicalize()?;
+        let paths = [Some(schema.as_path()), sink.as_deref(), jsonl.as_deref()];
+        crate::live_output::check_paths(&paths.into_iter().flatten().collect::<Vec<_>>())?;
         load_schema(&mut engine, &path)?;
     }
 
@@ -104,34 +103,30 @@ fn capture(args: crate::args::CaptureArgs, config: Config) -> Result<u8> {
         duration: args.duration.map(std::time::Duration::from_secs),
         ..Default::default()
     };
-    let run = packet_core::live::run_live_with_options(
+    let output = crate::live_output::start(
+        &mut engine,
+        stop.clone(),
+        args.format,
+        args.show_fields,
+        jsonl.as_deref(),
+    )?;
+    let result = packet_core::live::run_live_with_options(
         Box::new(source),
         engine,
         stop.clone(),
         sink.as_deref(),
         options,
-    )?;
-    let counters = run.counters();
-    let started = Instant::now();
-    let mut last = 0;
-    while !stop.load(Ordering::Relaxed) && !run.is_finished() {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let elapsed = started.elapsed().as_secs();
-        if elapsed > last {
-            last = elapsed;
-            eprintln!(
-                "[{elapsed:>4}s] delivered={} processed={} flows={} messages={} qdrop={} active_flows={} buffered_bytes={}",
-                counters.delivered.load(Ordering::Relaxed),
-                counters.processed.load(Ordering::Relaxed),
-                counters.flows_closed.load(Ordering::Relaxed),
-                counters.messages.load(Ordering::Relaxed),
-                counters.queue_dropped.load(Ordering::Relaxed),
-                counters.active_flows.load(Ordering::Relaxed),
-                counters.buffered_bytes.load(Ordering::Relaxed)
-            );
-        }
+    )
+    .and_then(|run| {
+        wait_for_live(&run, &stop);
+        run.join_with_report()
+    });
+    if let Some(output) = output {
+        output
+            .join()
+            .map_err(|_| anyhow::anyhow!("实时消息输出线程 panic"))??;
     }
-    let (engine, report) = run.join_with_report()?;
+    let (engine, report) = result?;
     let count = |n: Option<u64>| n.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into());
     eprintln!(
         "抓包结束 delivered={} processed={} qdrop={} kernel_drop={} interface_drop={} flows={} messages={}",
@@ -158,6 +153,33 @@ fn capture(args: crate::args::CaptureArgs, config: Config) -> Result<u8> {
     } else {
         0
     })
+}
+
+#[cfg(feature = "libpcap")]
+fn wait_for_live(run: &packet_core::live::LiveRun, stop: &std::sync::atomic::AtomicBool) {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    let counters = run.counters();
+    let started = Instant::now();
+    let mut last = 0;
+    while !stop.load(Ordering::Relaxed) && !run.is_finished() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let elapsed = started.elapsed().as_secs();
+        if elapsed > last {
+            last = elapsed;
+            eprintln!(
+                "[{elapsed:>4}s] delivered={} processed={} flows={} messages={} qdrop={} active_flows={} buffered_bytes={}",
+                counters.delivered.load(Ordering::Relaxed),
+                counters.processed.load(Ordering::Relaxed),
+                counters.flows_closed.load(Ordering::Relaxed),
+                counters.messages.load(Ordering::Relaxed),
+                counters.queue_dropped.load(Ordering::Relaxed),
+                counters.active_flows.load(Ordering::Relaxed),
+                counters.buffered_bytes.load(Ordering::Relaxed)
+            );
+        }
+    }
 }
 
 fn stream(args: crate::args::StreamArgs, config: Config) -> Result<u8> {
@@ -539,8 +561,8 @@ fn write_analysis(
     Ok(())
 }
 
-/// 缩进打印字段树（analyze --format text 的消息详情）。
-fn write_fields(
+/// 离线分析和实时采集共享的文本字段树。
+pub(crate) fn write_fields(
     out: &mut dyn Write,
     fields: &[packet_model::DecodedField],
     depth: usize,
@@ -558,7 +580,7 @@ fn write_fields(
             packet_model::FieldValue::I64(v) => format!("{v}"),
             packet_model::FieldValue::F32(v) => format!("{v}"),
             packet_model::FieldValue::F64(v) => format!("{v}"),
-            packet_model::FieldValue::Str(s) => format!("\"{s}\""),
+            packet_model::FieldValue::Str(s) => format!("{s:?}"),
             packet_model::FieldValue::Enum {
                 type_name,
                 variant,
